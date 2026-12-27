@@ -34,7 +34,9 @@ export class SignalingClient {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly clientId: string;
+  readonly clientId: string;
+  /** New for every page load, so the server can tell a reconnect from a second tab. */
+  private readonly sessionId = randomId();
 
   constructor(url: string) {
     this.url = url;
@@ -68,12 +70,6 @@ export class SignalingClient {
         return;
       } else {
         data = String(event.data);
-      }
-      try {
-        const parsed = JSON.parse(data);
-        console.log('[WS] ←', parsed.type || 'unknown', parsed);
-      } catch {
-        console.log('[WS] ← raw:', data);
       }
       this.enqueueMessage(data);
     };
@@ -121,7 +117,8 @@ export class SignalingClient {
               this.versionMismatchHandlers.forEach((h) => h(msg.version));
               this.shouldReconnect = false;
               this.ws?.close();
-              return;
+              this.messageQueue = [];
+              break;
             }
             // Welcome acknowledged — don't pass to regular handlers
             item.resolve();
@@ -160,13 +157,17 @@ export class SignalingClient {
     this.stopKeepAlive();
     this.clearReconnectTimer();
     this.flushSendQueue();
+    // Let go of the socket now, so joining another room straight away opens a
+    // fresh one, but give the last messages a moment to get out.
     const ws = this.ws;
-    setTimeout(() => {
-      ws?.close();
-      if (this.ws === ws) {
-        this.ws = null;
-      }
-    }, 100);
+    this.ws = null;
+    setTimeout(() => ws?.close(), 100);
+  }
+
+  /** Drop the connection and dial again, for when the call itself has failed. */
+  reconnect(): void {
+    this.shouldReconnect = true;
+    this.ws?.close();
   }
 
   private scheduleReconnect(): void {
@@ -238,7 +239,6 @@ export class SignalingClient {
   }
 
   send(msg: ClientMessage): void {
-    console.log('[WS] →', msg.type, msg);
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
     } else {
@@ -266,8 +266,8 @@ export class SignalingClient {
     this.versionMismatchHandlers.push(handler);
   }
 
-  join(room: string, displayName: string, password?: string): void {
-    this.send({ type: 'join', room, display_name: displayName, password, client_id: this.clientId });
+  join(room: string, displayName: string, options: { password?: string; color?: number; muted?: boolean } = {}): void {
+    this.send({ type: 'join', room, display_name: displayName, client_id: this.clientId, session_id: this.sessionId, ...options });
   }
 
   leave(): void {
@@ -302,6 +302,10 @@ export class SignalingClient {
     this.send({ type: 'chat', text });
   }
 
+  sendReaction(emoji: string): void {
+    this.send({ type: 'reaction', emoji });
+  }
+
   kickPeer(peerId: string): void {
     this.send({ type: 'kick_peer', peer_id: peerId });
   }
@@ -321,7 +325,11 @@ function getClientId(): string {
   }
   const existing = storage?.getItem(key);
   if (existing && /^[a-zA-Z0-9_-]{16,128}$/.test(existing)) return existing;
-  const value = globalThis.crypto?.randomUUID?.().replace(/-/g, '') ?? `${Date.now()}${Math.random().toString(36).slice(2)}`;
+  const value = randomId();
   storage?.setItem(key, value);
   return value;
+}
+
+function randomId(): string {
+  return globalThis.crypto?.randomUUID?.().replace(/-/g, '') ?? `${Date.now()}${Math.random().toString(36).slice(2)}`;
 }

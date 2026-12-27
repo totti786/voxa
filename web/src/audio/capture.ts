@@ -4,12 +4,25 @@ export interface AudioDevice {
   kind: 'audioinput' | 'audiooutput';
 }
 
-export async function enumerateAudioDevices(): Promise<AudioDevice[]> {
-  await navigator.mediaDevices.getUserMedia({ audio: true });
-  const devices = await navigator.mediaDevices.enumerateDevices();
+/**
+ * List microphones and speakers. Browsers hide device names until microphone
+ * access is granted, so with `askForNames` this briefly opens the microphone,
+ * and always closes it again.
+ */
+export async function enumerateAudioDevices(askForNames = false): Promise<AudioDevice[]> {
+  let devices = await navigator.mediaDevices.enumerateDevices();
+  if (askForNames && devices.some((d) => d.kind === 'audioinput' && !d.label)) {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    devices = await navigator.mediaDevices.enumerateDevices();
+    stopCapture(stream);
+  }
   return devices
-    .filter((d) => d.kind === 'audioinput' || d.kind === 'audiooutput')
-    .map((d) => ({ deviceId: d.deviceId, label: d.label || `Device ${d.deviceId.slice(0, 8)}`, kind: d.kind as 'audioinput' | 'audiooutput' }));
+    .filter((d) => (d.kind === 'audioinput' || d.kind === 'audiooutput') && d.deviceId)
+    .map((d, i) => ({
+      deviceId: d.deviceId,
+      label: d.label || `${d.kind === 'audioinput' ? 'Microphone' : 'Speaker'} ${i + 1}`,
+      kind: d.kind as 'audioinput' | 'audiooutput',
+    }));
 }
 
 export interface CaptureOptions {
@@ -30,7 +43,14 @@ export async function captureAudio(options: CaptureOptions = {}): Promise<MediaS
     video: false,
   };
 
-  return navigator.mediaDevices.getUserMedia(constraints);
+  try {
+    return await navigator.mediaDevices.getUserMedia(constraints);
+  } catch (err) {
+    // The chosen microphone was unplugged: use whatever is there instead.
+    const gone = err instanceof Error && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError');
+    if (options.deviceId && gone) return captureAudio({ ...options, deviceId: undefined });
+    throw err;
+  }
 }
 
 export function stopCapture(stream: MediaStream): void {

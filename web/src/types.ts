@@ -13,6 +13,11 @@ export interface JoinMessage extends SignalingMessage {
   password?: string;
   display_name: string;
   client_id: string;
+  /** Identifies one open page, so a reconnect replaces its own ghost. */
+  session_id?: string;
+  /** Index into the shared eight-colour palette. */
+  color?: number;
+  muted?: boolean;
 }
 
 export interface OfferMessage extends SignalingMessage {
@@ -70,22 +75,27 @@ export interface ChatMessage extends SignalingMessage {
   timestamp: number;
 }
 
-export interface ChatMessageEntry {
+export interface ChatEntry {
   type: 'chat';
-  peer_id: string;
+  id: number;
+  peerId: string;
+  /** Kept with the message, so it still reads right after its author has left. */
+  name: string;
+  color: number;
+  mine: boolean;
+  text: string;
+  timestamp: number;
+  failed?: boolean;
+}
+
+export interface SystemEntry {
+  type: 'system';
+  id: number;
   text: string;
   timestamp: number;
 }
 
-export interface SystemMessageEntry {
-  type: 'system';
-  event: 'peer_joined' | 'peer_left' | 'peer_mute' | 'peer_force_muted' | 'kicked' | 'ownership_changed';
-  peer_id: string;
-  actor_id?: string;
-  timestamp: number;
-}
-
-export type MessageEntry = ChatMessageEntry | SystemMessageEntry;
+export type MessageEntry = ChatEntry | SystemEntry;
 
 export interface ClientChatMessage extends SignalingMessage {
   type: 'chat';
@@ -103,6 +113,17 @@ export interface ForceMuteMessage extends SignalingMessage {
   muted: boolean;
 }
 
+export interface ClientReactionMessage extends SignalingMessage {
+  type: 'reaction';
+  emoji: string;
+}
+
+export interface ReactionMessage extends SignalingMessage {
+  type: 'reaction';
+  peer_id: string;
+  emoji: string;
+}
+
 export type ClientMessage =
   | JoinMessage
   | OfferMessage
@@ -115,6 +136,7 @@ export type ClientMessage =
   | ClientRtpCapabilitiesMessage
   | ResumeConsumerMessage
   | ClientChatMessage
+  | ClientReactionMessage
   | KickPeerMessage
   | ForceMuteMessage;
 
@@ -125,6 +147,7 @@ export interface PeerInfo {
   speaking: boolean;
   is_owner?: boolean;
   force_muted?: boolean;
+  color?: number;
 }
 
 export interface JoinedMessage extends SignalingMessage {
@@ -142,6 +165,7 @@ export interface PeerJoinedMessage extends SignalingMessage {
 export interface PeerLeftMessage extends SignalingMessage {
   type: 'peer_left';
   peer_id: string;
+  reason?: 'kicked';
 }
 
 export interface AnswerMessage extends SignalingMessage {
@@ -257,6 +281,7 @@ export type ServerMessage =
   | TransportFailedMessage
   | ProducerClosedMessage
   | ChatMessage
+  | ReactionMessage
   | PeerForceMutedMessage
   | OwnershipChangedMessage
   | KickedMessage
@@ -267,4 +292,6 @@ export interface RoomSummary {
   peerCount: number;
   hasPassword: boolean;
   maxUsers: number;
+  colors?: number[];
+  unclaimed?: boolean;
 }

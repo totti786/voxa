@@ -9,6 +9,8 @@ import { createRouter, getRouter } from '../sfu/router.js';
 import { createPeerTransports } from '../sfu/peer.js';
 import { connectTransport, produce, createConsumer } from '../sfu/integration.js';
 import { loadConfig, buildIceServers } from '../config.js';
+import { clientIp } from './clientIp.js';
+import { RateLimiter } from './rateLimit.js';
 import type { ServerMessage } from '../types.js';
 
 interface ClientContext {
@@ -22,22 +24,12 @@ interface ClientContext {
 const clients = new Map<WebSocket, ClientContext>();
 const routerLocks = new Map<string, Promise<Router>>();
 
-interface RateLimitEntry {
-  count: number;
-  resetTime: number;
-}
-
-const rateLimits = new Map<string, RateLimitEntry>();
-const RATE_LIMIT_MAX = 30;
-const RATE_LIMIT_WINDOW_MS = 10000;
-
-const ipRateLimits = new Map<string, RateLimitEntry>();
-const RATE_LIMIT_MAX_IP = 60;
-const RATE_LIMIT_WINDOW_MS_IP = 60000;
-
-const chatRateLimits = new Map<string, RateLimitEntry>();
-const CHAT_RATE_LIMIT_MAX = 5;
-const CHAT_RATE_LIMIT_WINDOW_MS = 10000;
+// Joining a full room and talking normally stays far below these. The address
+// limit is generous because one address can be a whole household or office.
+const peerLimiter = new RateLimiter(60, 10_000);
+const ipLimiter = new RateLimiter(1200, 60_000);
+const chatLimiter = new RateLimiter(8, 10_000);
+const reactionLimiter = new RateLimiter(12, 10_000);
 
 export function createSignalingServer(options: {
   port?: number;
@@ -58,6 +50,7 @@ export function createSignalingServer(options: {
         ctx.ws.close(1001, 'idle_timeout');
       }
     }
+    ipLimiter.prune(now);
   }, idleCheckIntervalMs);
 
   wss.on('close', () => {
@@ -71,7 +64,11 @@ export function createSignalingServer(options: {
       return;
     }
     const peerId = generatePeerId();
-    const ip = req.socket.remoteAddress || 'unknown';
+    const ip = clientIp(
+      req.socket.remoteAddress,
+      req.headers['x-forwarded-for'],
+      req.headers['cf-connecting-ip']
+    );
     const now = Date.now();
     clients.set(ws, { peerId, roomId: null, ws, ip, lastActivityAt: now });
 
@@ -84,29 +81,15 @@ export function createSignalingServer(options: {
       if (!ctx) return;
       ctx.lastActivityAt = now;
 
-      const clientIp = ctx.ip;
-      const ipLimit = ipRateLimits.get(clientIp);
-      if (ipLimit && now < ipLimit.resetTime) {
-        ipLimit.count += 1;
-        if (ipLimit.count > RATE_LIMIT_MAX_IP) {
-          send(ws, { type: 'error', message: 'ip_rate_limited' });
-          ws.close(1008, 'ip_rate_limited');
-          return;
-        }
-      } else {
-        ipRateLimits.set(clientIp, { count: 1, resetTime: now + RATE_LIMIT_WINDOW_MS_IP });
+      if (!ipLimiter.allow(ctx.ip, now)) {
+        send(ws, { type: 'error', message: 'ip_rate_limited' });
+        ws.close(1008, 'ip_rate_limited');
+        return;
       }
-
-      const limit = rateLimits.get(peerId);
-      if (limit && now < limit.resetTime) {
-        limit.count += 1;
-        if (limit.count > RATE_LIMIT_MAX) {
-          send(ws, { type: 'error', message: 'rate_limited' });
-          ws.close(1008, 'rate_limited');
-          return;
-        }
-      } else {
-        rateLimits.set(peerId, { count: 1, resetTime: now + RATE_LIMIT_WINDOW_MS });
+      if (!peerLimiter.allow(peerId, now)) {
+        send(ws, { type: 'error', message: 'rate_limited' });
+        ws.close(1008, 'rate_limited');
+        return;
       }
 
       let data: unknown;
@@ -141,9 +124,9 @@ export function createSignalingServer(options: {
         handlePeerLeave(ctx.roomId, ctx.peerId);
       }
       clients.delete(ws);
-      rateLimits.delete(peerId);
-      chatRateLimits.delete(peerId);
-      if (ctx) ipRateLimits.delete(ctx.ip);
+      peerLimiter.forget(peerId);
+      chatLimiter.forget(peerId);
+      reactionLimiter.forget(peerId);
     });
   });
 
@@ -161,7 +144,13 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
         send(ws, { type: 'error', message: 'already_in_room' });
         return;
       }
-      const result = joinRoom(msg.room, ctx.peerId, msg.display_name, ctx.peerId, msg.password, msg.client_id);
+      if (msg.session_id) dropGhost(msg.room, msg.session_id);
+      const previousOwner = roomState.getRoom(msg.room)?.ownerPeerId ?? null;
+      const result = joinRoom(msg.room, ctx.peerId, msg.display_name, ctx.peerId, msg.password, msg.client_id, {
+        sessionId: msg.session_id,
+        color: msg.color,
+        muted: msg.muted,
+      });
       if (!result.success) {
         send(ws, { type: 'error', message: result.error || 'join_failed' });
         return;
@@ -185,7 +174,9 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
       const transports = await createPeerTransports(router, ctx.peerId);
       const peer = roomState.getPeer(msg.room, ctx.peerId);
       if (!peer) {
-        send(ws, { type: 'error', message: 'peer_not_found' });
+        // They left while the transports were being made.
+        transports.sendTransport.close();
+        transports.recvTransport.close();
         return;
       }
       const config = loadConfig();
@@ -220,7 +211,10 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
         is_owner: room ? room.ownerPeerId === ctx.peerId : false,
       });
 
-      broadcast(ctx.roomId, { type: 'peer_joined', peer: roomState.toPeerInfo(roomState.getPeer(ctx.roomId, ctx.peerId)!) }, ctx.peerId);
+      broadcast(msg.room, { type: 'peer_joined', peer: roomState.toPeerInfo(peer, room) }, ctx.peerId);
+      if (previousOwner && previousOwner !== ctx.peerId && room?.ownerPeerId === ctx.peerId) {
+        broadcast(msg.room, { type: 'ownership_changed', peer_id: ctx.peerId }, ctx.peerId);
+      }
       break;
     }
     case 'leave': {
@@ -252,17 +246,17 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
       const room = roomState.getRoom(ctx.roomId);
       if (!room || room.ownerPeerId !== ctx.peerId) { send(ws, { type: 'error', message: 'not_owner' }); return; }
       const targetCtx = findClientByPeerId(msg.peer_id);
-      if (targetCtx) {
-        send(targetCtx.ws, { type: 'kicked', reason: 'kicked_by_owner' });
-        targetCtx.roomId = null;
-        setTimeout(() => {
-          if (targetCtx.ws.readyState === WebSocket.OPEN) {
-            targetCtx.ws.close(1008, 'kicked');
-          }
-        }, 2000);
-      }
-      handlePeerLeave(ctx.roomId, msg.peer_id);
+      if (!targetCtx || targetCtx.roomId !== ctx.roomId || targetCtx === ctx) return;
+      // Ban first: once the peer has left, the room no longer knows who to ban.
       kickPeer(ctx.roomId, msg.peer_id);
+      send(targetCtx.ws, { type: 'kicked', reason: 'kicked_by_owner' });
+      targetCtx.roomId = null;
+      setTimeout(() => {
+        if (targetCtx.ws.readyState === WebSocket.OPEN) {
+          targetCtx.ws.close(1008, 'kicked');
+        }
+      }, 2000);
+      handlePeerLeave(ctx.roomId, msg.peer_id, 'kicked');
       break;
     }
     case 'force_mute': {
@@ -270,6 +264,9 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
       const room = roomState.getRoom(ctx.roomId);
       if (!room || room.ownerPeerId !== ctx.peerId) { send(ws, { type: 'error', message: 'not_owner' }); return; }
       if (forceMutePeer(ctx.roomId, msg.peer_id, msg.muted)) {
+        const producer = roomState.getPeer(ctx.roomId, msg.peer_id)?.producer;
+        if (msg.muted) await producer?.pause();
+        else await producer?.resume();
         broadcast(ctx.roomId, { type: 'peer_force_muted', peer_id: msg.peer_id, muted: msg.muted });
         broadcast(ctx.roomId, { type: 'peer_mute', peer_id: msg.peer_id, muted: msg.muted });
       }
@@ -280,18 +277,16 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
         send(ws, { type: 'error', message: 'not_in_room' });
         return;
       }
-      const now = Date.now();
-      const chatLimit = chatRateLimits.get(ctx.peerId);
-      if (chatLimit && now < chatLimit.resetTime) {
-        chatLimit.count += 1;
-        if (chatLimit.count > CHAT_RATE_LIMIT_MAX) {
-          send(ws, { type: 'error', message: 'chat_rate_limited' });
-          return;
-        }
-      } else {
-        chatRateLimits.set(ctx.peerId, { count: 1, resetTime: now + CHAT_RATE_LIMIT_WINDOW_MS });
+      if (!chatLimiter.allow(ctx.peerId, Date.now())) {
+        send(ws, { type: 'error', message: 'chat_rate_limited' });
+        return;
       }
       broadcast(ctx.roomId, { type: 'chat', peer_id: ctx.peerId, text: msg.text, timestamp: Date.now() }, ctx.peerId);
+      break;
+    }
+    case 'reaction': {
+      if (!ctx.roomId || !reactionLimiter.allow(ctx.peerId, Date.now())) return;
+      broadcast(ctx.roomId, { type: 'reaction', peer_id: ctx.peerId, emoji: msg.emoji }, ctx.peerId);
       break;
     }
     case 'connect_transport': {
@@ -330,6 +325,8 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
 
       const producerPeer = roomState.getPeer(ctx.roomId, ctx.peerId);
       if (producerPeer && producerPeer.producer) {
+        // A reconnect must not be a way around the owner's mute.
+        if (producerPeer.forceMuted) await producerPeer.producer.pause();
         producerPeer.producer.on('@close', () => {
           if (!ctx.roomId) return;
           const stillHere = roomState.getPeer(ctx.roomId, ctx.peerId);
@@ -392,7 +389,17 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
   }
 }
 
-function handlePeerLeave(roomId: string, peerId: string): void {
+/** A dropped connection can linger until its timeout; the same page coming back replaces it. */
+function dropGhost(roomId: string, sessionId: string): void {
+  const ghost = roomState.findPeerBySession(roomId, sessionId);
+  if (!ghost) return;
+  const ghostCtx = findClientByPeerId(ghost.id);
+  if (ghostCtx) ghostCtx.roomId = null;
+  handlePeerLeave(roomId, ghost.id);
+  ghostCtx?.ws.close(1000, 'replaced');
+}
+
+function handlePeerLeave(roomId: string, peerId: string, reason?: 'kicked'): void {
   const peer = roomState.getPeer(roomId, peerId);
   if (peer) {
     if (peer.producer) {
@@ -422,12 +429,15 @@ function handlePeerLeave(roomId: string, peerId: string): void {
   const isLastPeer = room ? room.peers.size === 1 && room.peers.has(peerId) : false;
 
   leaveRoom(roomId, peerId);
-  broadcast(roomId, { type: 'peer_left', peer_id: peerId });
+  broadcast(roomId, { type: 'peer_left', peer_id: peerId, ...(reason ? { reason } : {}) });
 
   if (wasOwner) {
     const nextOwner = roomState.getLongestTenurePeer(roomId);
     if (nextOwner) {
-      roomState.clearForceMutedFlags(roomId);
+      for (const liftedId of roomState.clearForceMutedFlags(roomId)) {
+        void roomState.getPeer(roomId, liftedId)?.producer?.resume();
+        broadcast(roomId, { type: 'peer_force_muted', peer_id: liftedId, muted: false });
+      }
       transferOwnership(roomId, nextOwner.id);
       broadcast(roomId, { type: 'ownership_changed', peer_id: nextOwner.id });
     } else {

@@ -13,6 +13,11 @@ export interface JoinMessage extends SignalingMessage {
   password?: string;
   display_name: string;
   client_id: string;
+  /** Identifies one open page, so a reconnect replaces its own ghost. */
+  session_id?: string;
+  /** Index into the shared eight-colour palette. */
+  color?: number;
+  muted?: boolean;
 }
 
 export interface OfferMessage extends SignalingMessage {
@@ -79,6 +84,17 @@ export interface ForceMuteMessage extends SignalingMessage {
   muted: boolean;
 }
 
+export interface ClientReactionMessage extends SignalingMessage {
+  type: 'reaction';
+  emoji: string;
+}
+
+export interface ReactionMessage extends SignalingMessage {
+  type: 'reaction';
+  peer_id: string;
+  emoji: string;
+}
+
 export type ClientMessage =
   | JoinMessage
   | OfferMessage
@@ -92,6 +108,7 @@ export type ClientMessage =
   | ClientRtpCapabilitiesMessage
   | ResumeConsumerMessage
   | ClientChatMessage
+  | ClientReactionMessage
   | KickPeerMessage
   | ForceMuteMessage;
 
@@ -102,6 +119,7 @@ export interface PeerInfo {
   speaking: boolean;
   is_owner?: boolean;
   force_muted?: boolean;
+  color?: number;
 }
 
 export interface JoinedMessage extends SignalingMessage {
@@ -119,6 +137,7 @@ export interface PeerJoinedMessage extends SignalingMessage {
 export interface PeerLeftMessage extends SignalingMessage {
   type: 'peer_left';
   peer_id: string;
+  reason?: 'kicked';
 }
 
 export interface AnswerMessage extends SignalingMessage {
@@ -245,6 +264,7 @@ export type ServerMessage =
   | TransportFailedMessage
   | ProducerClosedMessage
   | ChatMessage
+  | ReactionMessage
   | PeerForceMutedMessage
   | OwnershipChangedMessage
   | KickedMessage

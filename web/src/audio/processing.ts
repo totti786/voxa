@@ -1,7 +1,10 @@
 export interface AudioGraph {
   context: AudioContext;
   source: MediaStreamAudioSourceNode;
-  gate: GainNode;
+  inputGain: GainNode;
+  /** Present only while the gate is switched on and its worklet has loaded. */
+  gate: AudioWorkletNode | null;
+  gateWanted: boolean;
   compressor: DynamicsCompressorNode;
   analyzer: AnalyserNode;
   destination: MediaStreamAudioDestinationNode;
@@ -17,9 +20,8 @@ export function createAudioGraph(inputStream: MediaStream): AudioGraph {
   const context = new AudioContext({ sampleRate: 48000 });
   const source = context.createMediaStreamSource(inputStream);
 
-  // Noise gate
-  const gate = context.createGain();
-  gate.gain.value = 1.0;
+  const inputGain = context.createGain();
+  inputGain.gain.value = 1.0;
 
   // Compressor
   const compressor = context.createDynamicsCompressor();
@@ -37,8 +39,8 @@ export function createAudioGraph(inputStream: MediaStream): AudioGraph {
   // Destination for processed stream
   const destination = context.createMediaStreamDestination();
 
-  source.connect(gate);
-  gate.connect(compressor);
+  source.connect(inputGain);
+  inputGain.connect(compressor);
   compressor.connect(analyzer);
   analyzer.connect(destination);
 
@@ -58,7 +60,9 @@ export function createAudioGraph(inputStream: MediaStream): AudioGraph {
   return {
     context,
     source,
-    gate,
+    inputGain,
+    gate: null,
+    gateWanted: false,
     compressor,
     analyzer,
     destination,
@@ -70,7 +74,41 @@ export function createAudioGraph(inputStream: MediaStream): AudioGraph {
 }
 
 export function setInputGain(graph: AudioGraph, gain: number): void {
-  graph.gate.gain.value = Math.max(0, Math.min(2, gain));
+  graph.inputGain.gain.value = Math.max(0, Math.min(2, gain));
+}
+
+/**
+ * Switch the noise gate on or off, or move its threshold. The meter reads the
+ * signal before the gate, so the threshold can be set by eye while it is closed.
+ */
+export async function setNoiseGate(graph: AudioGraph, enabled: boolean, thresholdDb: number): Promise<void> {
+  graph.gateWanted = enabled;
+  if (graph.gate) {
+    if (enabled) {
+      graph.gate.port.postMessage({ thresholdDb });
+      return;
+    }
+    graph.analyzer.disconnect();
+    graph.gate.disconnect();
+    graph.gate = null;
+    graph.analyzer.connect(graph.destination);
+    return;
+  }
+  if (!enabled || !graph.context.audioWorklet) return;
+
+  await graph.context.audioWorklet.addModule('/gate-worklet.js');
+  // Closed, switched off or already added while the module was loading.
+  if (graph._unloaded || !graph.gateWanted || graph.gate) return;
+  graph.gate = new AudioWorkletNode(graph.context, 'voxa-gate', {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    channelCount: 1,
+    channelCountMode: 'explicit',
+    processorOptions: { thresholdDb },
+  });
+  graph.analyzer.disconnect();
+  graph.analyzer.connect(graph.gate);
+  graph.gate.connect(graph.destination);
 }
 
 export function closeAudioGraph(graph: AudioGraph): void {
@@ -81,7 +119,8 @@ export function closeAudioGraph(graph: AudioGraph): void {
   graph.keepalive.disconnect();
   graph.keepaliveGain.disconnect();
   graph.source.disconnect();
-  graph.gate.disconnect();
+  graph.inputGain.disconnect();
+  graph.gate?.disconnect();
   graph.compressor.disconnect();
   graph.analyzer.disconnect();
   graph.destination.disconnect();
@@ -92,13 +131,12 @@ export function closeAudioGraph(graph: AudioGraph): void {
  * Set up Media Session API to tell the browser we're a communication app.
  * This helps prevent aggressive audio suspension on mobile.
  */
-export function setupMediaSession(roomId?: string): void {
+export function setupMediaSession(roomId: string, controls: { toggleMute(): void; leave(): void }): void {
   if (!('mediaSession' in navigator)) return;
 
   navigator.mediaSession.metadata = new MediaMetadata({
-    title: roomId ? `Room: ${roomId}` : 'Voxa',
-    artist: 'Voice Chat',
-    album: 'Voxa',
+    title: roomId,
+    artist: 'Voxa',
     artwork: [
       { src: '/icon.png', sizes: '192x192', type: 'image/png' },
     ],
@@ -110,10 +148,21 @@ export function setupMediaSession(roomId?: string): void {
   try {
     (navigator as any).mediaSession?.setMicrophoneActive?.(true);
   } catch (_) { /* not supported everywhere */ }
+
+  setSessionAction('togglemicrophone', controls.toggleMute);
+  setSessionAction('hangup', controls.leave);
+}
+
+function setSessionAction(action: string, handler: (() => void) | null): void {
+  try {
+    navigator.mediaSession.setActionHandler(action as MediaSessionAction, handler);
+  } catch (_) { /* this browser has no such button */ }
 }
 
 export function teardownMediaSession(): void {
   if (!('mediaSession' in navigator)) return;
   navigator.mediaSession.playbackState = 'none';
   navigator.mediaSession.metadata = null;
+  setSessionAction('togglemicrophone', null);
+  setSessionAction('hangup', null);
 }

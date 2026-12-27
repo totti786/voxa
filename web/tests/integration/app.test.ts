@@ -1,267 +1,512 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { VoiceApp } from '../../src/app.js';
 import { renderApp } from '../../src/ui/app.js';
+import type { PeerInfo } from '../../src/types.js';
 
-describe('VoiceApp integration', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    global.WebSocket = vi.fn(() => ({
-      send: vi.fn(),
-      close: vi.fn(),
-      readyState: 1,
-    })) as unknown as typeof WebSocket;
-    (global.WebSocket as any).OPEN = 1;
-    global.localStorage = {
-      getItem: vi.fn(),
-      setItem: vi.fn(),
-      removeItem: vi.fn(),
-      clear: vi.fn(),
-      length: 0,
-      key: vi.fn(),
-    } as unknown as Storage;
-    document.body.innerHTML = '';
+class FakeSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static all: FakeSocket[] = [];
+  readyState = 0;
+  sent: Array<Record<string, unknown>> = [];
+  onopen?: () => void;
+  onclose?: () => void;
+  onmessage?: (event: { data: string }) => void;
+  constructor() {
+    FakeSocket.all.push(this);
+  }
+  send(data: string) {
+    this.sent.push(JSON.parse(data));
+  }
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.onclose?.();
+  }
+  open() {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+  /** Deliver messages from the server, in order. */
+  async receive(...messages: Array<Record<string, unknown>>) {
+    for (const message of messages) this.onmessage?.({ data: JSON.stringify(message) });
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  last(type: string) {
+    return this.sent.filter((m) => m.type === type).at(-1);
+  }
+  static get current() {
+    return FakeSocket.all.at(-1)!;
+  }
+}
+
+const peer = (id: string, display_name: string, extra: Partial<PeerInfo> = {}): PeerInfo => ({
+  id,
+  display_name,
+  muted: false,
+  speaking: false,
+  is_owner: false,
+  ...extra,
+});
+
+let app: VoiceApp;
+let unmount: (() => void) | null = null;
+let micWorks: boolean;
+
+function createApp(name = 'Tarek'): VoiceApp {
+  app = new VoiceApp('ws://test/ws');
+  let active = false;
+  vi.spyOn(app.microphone, 'start').mockImplementation(async () => {
+    if (!micWorks) throw Object.assign(new Error('denied'), { name: 'NotAllowedError' });
+    active = true;
+    return true;
+  });
+  vi.spyOn(app.microphone, 'stop').mockImplementation(() => void (active = false));
+  vi.spyOn(app.microphone, 'active', 'get').mockImplementation(() => active);
+  app.setPrefs({ name, color: 3 });
+  return app;
+}
+
+async function enterRoom(peers: PeerInfo[] = [], { owner = false, room = 'test-room' } = {}): Promise<FakeSocket> {
+  app.join(room);
+  const socket = FakeSocket.current;
+  socket.open();
+  await socket.receive({ type: 'welcome', version: 1 }, { type: 'joined', peers, self_peer_id: 'me', is_owner: owner });
+  return socket;
+}
+
+const state = () => app.store.getState();
+const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+const byLabel = (label: string) => $<HTMLButtonElement>(`[aria-label="${label}"]`);
+const press = (key: string, init: KeyboardEventInit = {}) => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...init }));
+const release = (key: string) => document.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+const panelOf = (name: string) =>
+  [...document.querySelectorAll<HTMLElement>('.slot:not(.leaving) .panel')].find((p) => p.querySelector('.panel-name')?.textContent === name);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  FakeSocket.all = [];
+  micWorks = true;
+  vi.stubGlobal('WebSocket', FakeSocket);
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => [] })));
+  localStorage.clear();
+  window.history.replaceState(null, '', '/');
+  document.body.innerHTML = '<div id="app"></div>';
+});
+
+afterEach(() => {
+  unmount?.();
+  unmount = null;
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const mount = () => (unmount = renderApp($('#app'), app));
+
+describe('joining', () => {
+  it('starts in the lobby with nothing going on', () => {
+    createApp();
+    expect(state()).toMatchObject({ phase: 'lobby', peers: [], localMuted: false, deafened: false, mic: 'off' });
   });
 
-  it('creates app with initial state', () => {
-    const app = new VoiceApp('ws://test/ws');
-    const state = app.store.getState();
-    expect(state.connected).toBe(false);
-    expect(state.peers).toEqual([]);
-    expect(state.localMuted).toBe(false);
+  it('introduces itself with name, colour and mute state', async () => {
+    createApp();
+    app.setPrefs({ joinMuted: true });
+    const socket = await enterRoom([peer('p1', 'Mira')]);
+    expect(socket.last('join')).toMatchObject({ room: 'test-room', display_name: 'Tarek', color: 3, muted: true });
+    expect(state()).toMatchObject({ phase: 'room', roomId: 'test-room', localMuted: true });
+    expect(state().peers).toHaveLength(1);
   });
 
-  it('toggles mute state and pauses the producer', () => {
-    const app = new VoiceApp('ws://test/ws');
-    const producer = {
-      paused: false,
-      pause: vi.fn(function (this: any) {
-        this.paused = true;
-      }),
-      resume: vi.fn(function (this: any) {
-        this.paused = false;
-      }),
-    };
-    app.producer = producer as any;
+  it.each([
+    ['wrong_password', /password is not right/],
+    ['room_full', /full/],
+    ['banned', /removed from/],
+  ])('goes back to the lobby and explains when refused with %s', async (code, text) => {
+    createApp();
+    app.join('Private', 'nope');
+    const socket = FakeSocket.current;
+    socket.open();
+    await socket.receive({ type: 'welcome', version: 1 }, { type: 'error', message: code });
+    expect(state().phase).toBe('lobby');
+    expect(state().joinError).toMatchObject({ roomId: 'Private', code });
+    expect(state().joinError?.text).toMatch(text);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(FakeSocket.all).toHaveLength(1);
+  });
 
+  it('gives up with an explanation when the server never answers', async () => {
+    createApp();
+    app.join('test-room');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(state().phase).toBe('lobby');
+    expect(state().joinError?.code).toBe('unreachable');
+  });
+
+  it('lets you listen when the microphone is blocked, and shows others you are muted', async () => {
+    micWorks = false;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    createApp();
+    const socket = await enterRoom();
+    expect(state()).toMatchObject({ phase: 'room', mic: 'denied', localMuted: true });
+    expect(socket.last('mute') ?? socket.last('join')).toMatchObject({ muted: true });
+  });
+});
+
+describe('during a call', () => {
+  it('comes back after a dropped connection with the same mute state and start time', async () => {
+    createApp();
+    const first = await enterRoom([peer('p1', 'Mira')]);
     app.setMute(true);
-    expect(app.store.getState().localMuted).toBe(true);
-    expect(producer.pause).toHaveBeenCalled();
-    expect(producer.paused).toBe(true);
+    const { joinedAt } = state();
+    first.close();
+    expect(state()).toMatchObject({ phase: 'room', reconnecting: true });
 
-    app.setMute(false);
-    expect(app.store.getState().localMuted).toBe(false);
-    expect(producer.resume).toHaveBeenCalled();
-    expect(producer.paused).toBe(false);
-  });
-
-  it('toggles deafen state', () => {
-    const app = new VoiceApp('ws://test/ws');
-    app.setDeafen(true);
-    expect(app.store.getState().deafened).toBe(true);
-    app.setDeafen(false);
-    expect(app.store.getState().deafened).toBe(false);
-  });
-
-  it('gates outgoing audio with push-to-talk using the producer', () => {
-    const app = new VoiceApp('ws://test/ws');
-    const producer = {
-      paused: false,
-      pause: vi.fn(function (this: any) {
-        this.paused = true;
-      }),
-      resume: vi.fn(function (this: any) {
-        this.paused = false;
-      }),
-    };
-    app.producer = producer as any;
-
-    app.store.setState({ pttEnabled: true });
-    app.setPttActive(false);
-    expect(producer.pause).toHaveBeenCalled();
-    expect(producer.paused).toBe(true);
-
-    app.setPttActive(true);
-    expect(producer.resume).toHaveBeenCalled();
-    expect(producer.paused).toBe(false);
-  });
-
-  it('clears speaking state when push-to-talk is released', () => {
-    const app = new VoiceApp('ws://test/ws');
-    const setSpeaking = vi.spyOn(app.signaling, 'setSpeaking');
-    app.store.setState({ pttEnabled: true, localSpeaking: true });
-
-    app.setPttActive(false);
-    expect(app.store.getState().localSpeaking).toBe(false);
-    expect(setSpeaking).toHaveBeenCalledWith(false);
-  });
-
-  it('does not clear speaking state on PTT release when PTT is disabled', () => {
-    const app = new VoiceApp('ws://test/ws');
-    const setSpeaking = vi.spyOn(app.signaling, 'setSpeaking');
-    app.store.setState({ pttEnabled: false, localSpeaking: true });
-
-    app.setPttActive(false);
-    expect(app.store.getState().localSpeaking).toBe(true);
-    expect(setSpeaking).not.toHaveBeenCalled();
-  });
-
-  it('produces the processed audio track when an audio graph is available', async () => {
-    const app = new VoiceApp('ws://test/ws');
-    const rawTrack = { id: 'raw-track' } as MediaStreamTrack;
-    const processedTrack = { id: 'processed-track' } as MediaStreamTrack;
-    const produce = vi.fn().mockResolvedValue({ id: 'producer-1' });
-
-    app.localStream = {
-      getAudioTracks: () => [rawTrack],
-    } as unknown as MediaStream;
-    app.audioGraph = {
-      outputStream: {
-        getAudioTracks: () => [processedTrack],
-      },
-    } as unknown as ReturnType<typeof import('../../src/audio/processing.js').createAudioGraph>;
-    app.sendTransport = {
-      produce,
-    } as unknown as typeof app.sendTransport;
-
-    await (app as any).produceAudio();
-
-    expect(produce).toHaveBeenCalledWith({ track: processedTrack });
-  });
-
-  it('creates mediasoup transports without forcing relay ICE', async () => {
-    const app = new VoiceApp('ws://test/ws');
-    const createSendTransport = vi.fn().mockReturnValue({
-      on: vi.fn(),
-    });
-    app.device = {
-      createSendTransport,
-      createRecvTransport: vi.fn(),
-      rtpCapabilities: {},
-    } as any;
-
-    await (app as any).handleServerMessage({
-      type: 'transport_params',
-      direction: 'send',
-      id: 'transport-1',
-      iceParameters: {},
-      iceCandidates: [],
-      dtlsParameters: {},
-      iceServers: [],
-    });
-
-    expect(createSendTransport).toHaveBeenCalledWith(
-      expect.not.objectContaining({ iceTransportPolicy: 'relay' })
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = FakeSocket.current;
+    expect(second).not.toBe(first);
+    second.open();
+    expect(second.last('join')).toMatchObject({ room: 'test-room', muted: true, session_id: first.last('join')?.session_id });
+    await second.receive(
+      { type: 'welcome', version: 1 },
+      { type: 'joined', peers: [peer('p9', 'Mira')], self_peer_id: 'me2', is_owner: false }
     );
+    expect(state()).toMatchObject({ reconnecting: false, localMuted: true, joinedAt });
+    expect(state().peers.map((p) => p.id)).toEqual(['p9']);
   });
 
-  it('activates PTT on P key hold and auto-enables PTT mode', () => {
-    const app = new VoiceApp('ws://test/ws');
-    const producer = {
-      paused: false,
-      pause: vi.fn(function (this: any) { this.paused = true; }),
-      resume: vi.fn(function (this: any) { this.paused = false; }),
-    };
-    app.producer = producer as any;
-
-    expect(app.store.getState().pttEnabled).toBe(false);
-
-    app.setPttActiveFromKey(true);
-    expect(app.store.getState().pttEnabled).toBe(true);
-    expect(app.store.getState().pttActive).toBe(true);
-
-    app.setPttActiveFromKey(false);
-    expect(app.store.getState().pttActive).toBe(false);
-    expect(producer.pause).toHaveBeenCalled();
-    expect(app.store.getState().pttEnabled).toBe(true);
+  it('keeps two people with the same name apart', async () => {
+    createApp();
+    const socket = await enterRoom([peer('p1', 'Sam')]);
+    await socket.receive({ type: 'peer_joined', peer: peer('p2', 'Sam') });
+    expect(state().peers.map((p) => p.id)).toEqual(['p1', 'p2']);
+    await socket.receive({ type: 'peer_left', peer_id: 'p1' });
+    expect(state().peers.map((p) => p.id)).toEqual(['p2']);
   });
 
-  it('toggles mute on M key via setMute', () => {
-    const app = new VoiceApp('ws://test/ws');
-    app.setMute(true);
-    expect(app.store.getState().localMuted).toBe(true);
+  it('names people in the log, also when they are removed', async () => {
+    createApp();
+    const socket = await enterRoom();
+    await socket.receive(
+      { type: 'peer_joined', peer: peer('p1', 'Bob') },
+      { type: 'peer_left', peer_id: 'p1' },
+      { type: 'peer_joined', peer: peer('p2', 'Ada') },
+      { type: 'peer_left', peer_id: 'p2', reason: 'kicked' }
+    );
+    expect(state().messages.map((m) => m.text)).toEqual(['Bob joined', 'Bob left', 'Ada joined', 'Ada was removed']);
+  });
+
+  it('never opens the microphone by itself when the owner lifts a mute', async () => {
+    createApp();
+    const socket = await enterRoom();
+    await socket.receive({ type: 'peer_force_muted', peer_id: 'me', muted: true });
+    expect(state()).toMatchObject({ localForceMuted: true, localMuted: true });
     app.setMute(false);
-    expect(app.store.getState().localMuted).toBe(false);
+    expect(state().localMuted).toBe(true);
+
+    await socket.receive({ type: 'peer_force_muted', peer_id: 'me', muted: false });
+    expect(state()).toMatchObject({ localForceMuted: false, localMuted: true });
+    app.setMute(false);
+    expect(state().localMuted).toBe(false);
   });
 
-  it('toggles deafen on D key via setDeafen', () => {
-    const app = new VoiceApp('ws://test/ws');
-    app.setDeafen(true);
-    expect(app.store.getState().deafened).toBe(true);
-    app.setDeafen(false);
-    expect(app.store.getState().deafened).toBe(false);
+  it('returns to the lobby with a reason when removed, and stays out', async () => {
+    createApp();
+    const socket = await enterRoom();
+    await socket.receive({ type: 'kicked' });
+    expect(state().phase).toBe('lobby');
+    expect(state().joinError?.code).toBe('kicked');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(FakeSocket.all).toHaveLength(1);
   });
 
-  it('renders chat bar with empty state', () => {
-    const app = new VoiceApp('ws://test/ws');
-    renderApp(document.body, app);
-    app.join('test-room', 'Alice');
-    app.store.setState({ connecting: false, connected: true, roomId: 'test-room' });
-    
-    const bar = document.body.querySelector('.chat-bar') as HTMLElement;
-    expect(bar).toBeTruthy();
-    
-    const preview = bar.querySelector('.chat-bar-preview') as HTMLElement;
-    expect(preview.textContent).toBe('No messages yet');
-    expect(preview.classList.contains('empty')).toBe(true);
+  it('passes ownership on', async () => {
+    createApp();
+    const socket = await enterRoom([peer('p1', 'Mira', { is_owner: true })]);
+    await socket.receive({ type: 'ownership_changed', peer_id: 'me' });
+    expect(state().localIsOwner).toBe(true);
+    expect(state().peers[0].is_owner).toBe(false);
   });
 
-  it('renders connected controls with side rails and extra sliders below', () => {
-    const app = new VoiceApp('ws://test/ws');
-    renderApp(document.body, app);
-    app.join('test-room', 'Alice');
-    app.store.setState({ connecting: false, connected: true, roomId: 'test-room' });
-
-    const stage = document.body.querySelector('.connected-stage') as HTMLElement;
-    expect(stage).toBeTruthy();
-
-    expect(stage.querySelector('.control-btn[data-role="deafen"]')).toBeTruthy();
-    expect(stage.querySelector('.control-btn[data-role="mic"]')).toBeTruthy();
-    expect(stage.querySelector('.control-btn[data-role="leave"]')).toBeTruthy();
-    expect(stage.querySelector('.control-slider[data-role="input-gain"]')).toBeTruthy();
-    expect(stage.querySelector('.control-btn[data-role="ptt"]')).toBeTruthy();
-
-    const extras = stage.querySelectorAll('.control-extras .extra-slider');
-    expect(extras).toHaveLength(2);
+  it('remembers how loud each person is for you', async () => {
+    createApp();
+    await enterRoom([peer('p1', 'Mira')]);
+    app.setPersonVolume('p1', 1.6);
+    expect(app.personVolume('Mira')).toBe(1.6);
+    expect(createApp().personVolume('Mira')).toBe(1.6);
   });
 
-  it('shows system message when peer joins', () => {
-    const app = new VoiceApp('ws://test/ws');
-    renderApp(document.body, app);
-    app.join('test-room', 'Alice');
-    app.store.setState({ connecting: false, connected: true, roomId: 'test-room' });
-    
-    // Simulate peer_joined event
-    app.store.setState({
-      peers: [{ id: 'peer-1', display_name: 'Bob', muted: false, speaking: false }],
-      messages: [{
-        type: 'system',
-        event: 'peer_joined',
-        peer_id: 'peer-1',
-        timestamp: Date.now(),
-      }],
-    });
-    
-    const messages = document.body.querySelector('.chat-messages') as HTMLElement;
-    const systemMsg = messages.querySelector('.chat-system-message') as HTMLElement;
-    expect(systemMsg).toBeTruthy();
-    expect(systemMsg.textContent).toContain('Bob joined the room');
+  it('marks a message that was not delivered', async () => {
+    createApp();
+    const socket = await enterRoom();
+    app.sendChat('  hello ');
+    expect(socket.last('chat')).toEqual({ type: 'chat', text: 'hello' });
+    await socket.receive({ type: 'error', message: 'chat_rate_limited' });
+    expect(state().messages.at(-1)).toMatchObject({ text: 'hello', failed: true });
   });
 
-  it('expands and collapses chat dropdown on bar click', () => {
-    const app = new VoiceApp('ws://test/ws');
-    renderApp(document.body, app);
-    app.join('test-room', 'Alice');
-    app.store.setState({ connecting: false, connected: true, roomId: 'test-room' });
-    
-    const bar = document.body.querySelector('.chat-bar') as HTMLElement;
-    const dropdown = document.body.querySelector('.chat-dropdown') as HTMLElement;
-    
-    expect(dropdown.style.display).toBe('none');
-    
-    bar.click();
-    expect(dropdown.style.display).toBe('flex');
-    
-    bar.click();
-    expect(dropdown.style.display).toBe('none');
+  it('stops refreshing the room list while in a call', async () => {
+    createApp();
+    app.startRoomPolling();
+    await enterRoom();
+    const calls = vi.mocked(fetch).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetch).toHaveBeenCalledTimes(calls);
+  });
+});
+
+describe('talking', () => {
+  it('stops sending while muted and starts again after', async () => {
+    createApp();
+    await enterRoom();
+    const setSending = vi.spyOn(app.media, 'setSending');
+    app.setMute(true);
+    expect(state().localMuted).toBe(true);
+    expect(setSending).toHaveBeenLastCalledWith(false);
+    app.setMute(false);
+    expect(state().localMuted).toBe(false);
+    expect(setSending).toHaveBeenLastCalledWith(true);
+  });
+
+  it('sends only while push to talk is held', async () => {
+    createApp();
+    await enterRoom();
+    const setSending = vi.spyOn(app.media, 'setSending');
+    app.setPrefs({ pushToTalk: true });
+    expect(setSending).toHaveBeenLastCalledWith(false);
+    app.setPttActive(true);
+    expect(setSending).toHaveBeenLastCalledWith(true);
+    app.setPttActive(false);
+    expect(setSending).toHaveBeenLastCalledWith(false);
+  });
+
+  it('tells others you are talking, and takes it back on mute or release', async () => {
+    createApp();
+    const socket = await enterRoom();
+    vi.spyOn(app.microphone, 'detectSpeech').mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(state().localSpeaking).toBe(true);
+    expect(socket.last('speaking')).toMatchObject({ speaking: true });
+    app.setMute(true);
+    expect(state().localSpeaking).toBe(false);
+    expect(socket.last('speaking')).toMatchObject({ speaking: false });
+
+    app.setMute(false);
+    app.setPrefs({ pushToTalk: true });
+    app.setPttActive(true);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(state().localSpeaking).toBe(true);
+    app.setPttActive(false);
+    expect(state().localSpeaking).toBe(false);
+  });
+
+  it('points out when you talk into a muted microphone', async () => {
+    createApp();
+    await enterRoom();
+    app.setMute(true);
+    vi.spyOn(app.microphone, 'detectSpeech').mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(state().talkingWhileMuted).toBe(false);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(state()).toMatchObject({ talkingWhileMuted: true, localSpeaking: false });
+  });
+
+  it("clears a remote peer's speaking flag when they mute", async () => {
+    createApp();
+    const socket = await enterRoom([peer('p1', 'Bob', { speaking: true })]);
+    await socket.receive({ type: 'peer_mute', peer_id: 'p1', muted: true });
+    expect(state().peers[0]).toMatchObject({ muted: true, speaking: false });
+  });
+});
+
+describe('lobby screen', () => {
+  const rooms = [
+    { id: 'General', peerCount: 2, hasPassword: false, maxUsers: 10, colors: [1, 2] },
+    { id: 'Private', peerCount: 0, hasPassword: true, maxUsers: 4, colors: [] },
+  ];
+  const row = (id: string) => [...document.querySelectorAll<HTMLButtonElement>('.room-join')].find((r) => r.textContent?.includes(id))!;
+
+  it('lists rooms and joins one with a tap', () => {
+    createApp();
+    mount();
+    app.store.setState({ rooms, roomsLoaded: true });
+    expect(row('General').textContent).toContain('2 people');
+    expect(row('Private').textContent).toContain('Empty');
+    row('General').click();
+    expect(state()).toMatchObject({ phase: 'joining', roomId: 'General' });
+  });
+
+  it('asks for a name first when there is none', () => {
+    createApp('');
+    mount();
+    app.store.setState({ rooms, roomsLoaded: true });
+    row('General').click();
+    expect(state().phase).toBe('lobby');
+    expect($('#name-hint').textContent).toMatch(/name/);
+    expect(document.activeElement).toBe($('.me-name'));
+  });
+
+  it('asks for the password and keeps asking until it is right', async () => {
+    createApp();
+    mount();
+    app.store.setState({ rooms, roomsLoaded: true });
+    row('Private').click();
+    const input = $<HTMLInputElement>('dialog input');
+    const submit = () => $('dialog form').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    submit();
+    expect(state().phase).toBe('lobby');
+    input.value = 'wrong';
+    submit();
+    const socket = FakeSocket.current;
+    socket.open();
+    expect(socket.last('join')).toMatchObject({ password: 'wrong' });
+    await socket.receive({ type: 'welcome', version: 1 }, { type: 'error', message: 'wrong_password' });
+    expect($('dialog .field-error').textContent).toMatch(/not right/);
+    expect($('dialog input')).toBe(input);
+  });
+
+  it('leads straight to the room named in an invite', async () => {
+    window.history.replaceState(null, '', '/r/General');
+    createApp();
+    mount();
+    app.store.setState({ rooms, roomsLoaded: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(window.location.pathname).toBe('/r/General');
+    expect(document.body.textContent).toContain('General');
+  });
+});
+
+describe('room screen', () => {
+  it('shows a panel for everyone, you included, and removes it when they leave', async () => {
+    createApp();
+    mount();
+    const socket = await enterRoom([peer('p1', 'Mira', { color: 1 }), peer('p2', 'Ada', { muted: true })]);
+    expect(panelOf('Mira')?.dataset.voice).toBe('quiet');
+    expect(panelOf('Ada')?.dataset.voice).toBe('mute');
+    expect(panelOf('Tarek')).toBeTruthy();
+    await socket.receive({ type: 'peer_speaking', peer_id: 'p1', speaking: true });
+    expect(panelOf('Mira')?.dataset.voice).toBe('talk');
+    await socket.receive({ type: 'peer_left', peer_id: 'p1' });
+    expect(panelOf('Mira')).toBeUndefined();
+  });
+
+  it('has a dock with mute, sound, reactions, chat and leave', async () => {
+    createApp();
+    mount();
+    const socket = await enterRoom();
+    byLabel('Mute').click();
+    expect(state().localMuted).toBe(true);
+    byLabel('Turn sound off').click();
+    expect(state().deafened).toBe(true);
+    byLabel('React').click();
+    $<HTMLButtonElement>('.reaction-tray button').click();
+    expect(socket.last('reaction')).toMatchObject({ emoji: '👍' });
+    byLabel('Leave room').click();
+    expect(socket.last('leave')).toBeTruthy();
+    expect(state().phase).toBe('lobby');
+    expect($('.lobby')).toBeTruthy();
+  });
+
+  it('counts messages that arrive while chat is closed, and shows them when it opens', async () => {
+    createApp();
+    mount();
+    const socket = await enterRoom([peer('p1', 'Mira')]);
+    expect($('.chat').hidden).toBe(true);
+    await socket.receive({ type: 'chat', peer_id: 'p1', text: 'over here', timestamp: 1 });
+    expect($('.badge').textContent).toBe('1');
+    expect(panelOf('Mira')?.querySelector('.panel-speech')?.textContent).toBe('over here');
+    $<HTMLButtonElement>('[aria-label^="Open chat"]').click();
+    expect($('.chat').hidden).toBe(false);
+    expect($('.badge').hidden).toBe(true);
+    expect($('.chat-list').textContent).toContain('over here');
+    $<HTMLButtonElement>('.chat header button').click();
+    expect($('.chat').hidden).toBe(true);
+  });
+
+  it('applies each shortcut exactly once', async () => {
+    createApp();
+    mount();
+    await enterRoom();
+    press('m');
+    expect(state().localMuted).toBe(true);
+    press('m');
+    expect(state().localMuted).toBe(false);
+    press('d');
+    expect(state().deafened).toBe(true);
+    press('d');
+    expect(state().deafened).toBe(false);
+  });
+
+  it('leaves browser shortcuts, held keys and typing alone', async () => {
+    createApp();
+    mount();
+    await enterRoom();
+    press('d', { ctrlKey: true });
+    press('m', { metaKey: true });
+    press('m', { repeat: true });
+    expect(state()).toMatchObject({ deafened: false, localMuted: false });
+    press('c');
+    $('.chat textarea').focus();
+    press('m');
+    expect(state().localMuted).toBe(false);
+  });
+
+  it('switches to push to talk with P, and lets go when the window loses focus', async () => {
+    createApp();
+    mount();
+    await enterRoom();
+    press('p');
+    expect(state()).toMatchObject({ pttActive: true, prefs: { pushToTalk: true } });
+    release('p');
+    expect(state()).toMatchObject({ pttActive: false, prefs: { pushToTalk: true } });
+    press('p');
+    window.dispatchEvent(new Event('blur'));
+    expect(state().pttActive).toBe(false);
+  });
+
+  it('can be muted from your own panel, which is a real button', async () => {
+    createApp();
+    mount();
+    await enterRoom();
+    const own = panelOf('Tarek') as HTMLButtonElement;
+    expect(own.tagName).toBe('BUTTON');
+    own.click();
+    expect(state().localMuted).toBe(true);
+    own.click();
+    expect(state().localMuted).toBe(false);
+  });
+
+  it('offers removing and muting people only to the owner', async () => {
+    createApp();
+    mount();
+    const socket = await enterRoom([peer('p1', 'Mira')]);
+    const buttons = () => [...document.querySelectorAll<HTMLElement>('dialog button')].filter((b) => !b.closest('[hidden]')).map((b) => b.textContent);
+    panelOf('Mira')!.click();
+    expect(buttons()).not.toContain('Remove from room');
+    await socket.receive({ type: 'ownership_changed', peer_id: 'me' });
+    expect(buttons()).toContain('Remove from room');
+    [...document.querySelectorAll<HTMLElement>('dialog button')].find((b) => b.textContent === 'Remove from room')!.click();
+    expect(socket.last('kick_peer')).toBeUndefined();
+    [...document.querySelectorAll<HTMLElement>('dialog button')].find((b) => b.textContent === 'Remove')!.click();
+    expect(socket.last('kick_peer')).toMatchObject({ peer_id: 'p1' });
+  });
+
+  it('says when the connection dropped', async () => {
+    createApp();
+    mount();
+    const socket = await enterRoom();
+    expect($('.room-strip').hidden).toBe(true);
+    socket.close();
+    expect($('.room-strip').hidden).toBe(false);
+    expect($('.room-strip').textContent).toMatch(/Connection lost/);
+  });
+
+  it('shows names as text, never as markup', async () => {
+    createApp();
+    mount();
+    await enterRoom([peer('p1', '<img src=x onerror=alert(1)>')]);
+    expect(document.querySelector('.panel img')).toBeNull();
+    expect(panelOf('<img src=x onerror=alert(1)>')).toBeTruthy();
   });
 });

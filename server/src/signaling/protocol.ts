@@ -1,6 +1,18 @@
 import type { ClientMessage, ServerMessage } from '../types.js';
 
 export const PROTOCOL_VERSION = 1;
+export const PALETTE_SIZE = 8;
+export const REACTIONS = ['👍', '❤️', '😂', '👏', '😮', '🔥'];
+
+const ID_PATTERN = /^[a-zA-Z0-9_-]{16,128}$/;
+
+export function isClientId(value: unknown): value is string {
+  return typeof value === 'string' && ID_PATTERN.test(value);
+}
+
+function isPaletteIndex(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < PALETTE_SIZE;
+}
 
 export function validateClientMessage(data: unknown): ClientMessage | null {
   if (typeof data !== 'object' || data === null) return null;
@@ -9,16 +21,19 @@ export function validateClientMessage(data: unknown): ClientMessage | null {
 
   switch (msg.type) {
     case 'join':
-      if (typeof msg.room !== 'string' || typeof msg.display_name !== 'string' || typeof msg.client_id !== 'string') return null;
+      if (typeof msg.room !== 'string' || typeof msg.display_name !== 'string') return null;
       if (!msg.room.trim() || msg.room.length > 64) return null;
       if (!msg.display_name.trim() || msg.display_name.length > 32) return null;
-      if (!/^[a-zA-Z0-9_-]{16,128}$/.test(msg.client_id)) return null;
+      if (!isClientId(msg.client_id)) return null;
       return {
         type: 'join',
         room: msg.room.trim(),
         password: typeof msg.password === 'string' ? msg.password : undefined,
         display_name: msg.display_name.trim(),
         client_id: msg.client_id,
+        session_id: isClientId(msg.session_id) ? msg.session_id : undefined,
+        color: isPaletteIndex(msg.color) ? msg.color : undefined,
+        muted: typeof msg.muted === 'boolean' ? msg.muted : undefined,
       };
     case 'offer':
       if (typeof msg.sdp !== 'string') return null;
@@ -91,6 +106,9 @@ export function validateClientMessage(data: unknown): ClientMessage | null {
       const trimmed = msg.text.trim();
       if (!trimmed || trimmed.length > 500) return null;
       return { type: 'chat', text: trimmed };
+    case 'reaction':
+      if (typeof msg.emoji !== 'string' || !REACTIONS.includes(msg.emoji)) return null;
+      return { type: 'reaction', emoji: msg.emoji };
     case 'kick_peer':
       if (typeof msg.peer_id !== 'string') return null;
       return { type: 'kick_peer', peer_id: msg.peer_id };

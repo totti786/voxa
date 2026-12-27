@@ -26,6 +26,38 @@ npm install
 npm run dev
 ```
 
+**UI preview (no server needed):**
+
+`http://localhost:5173/dev/preview.html` runs the real interface on a pretend
+call, voices included. Options go in the address:
+
+| Option | Values |
+|---|---|
+| `screen` | `lobby`, `room` |
+| `people` | `0` to `9` others in the room |
+| `rooms` | `some`, `empty`, `loading`, `error` |
+| `theme` | `light`, `dark` |
+| `name`, `color` | your name, and `0` to `7` |
+| `owner`, `still` | run the room yourself, nobody talks |
+
+## Using it
+
+- Every room has a link, `/r/<room name>`, which the **Invite** button copies.
+- Whoever makes a room runs it: they can mute people for everyone, remove them,
+  and remove the room once it is empty. Someone removed can come back after 5
+  minutes.
+- Shortcuts in a room: `M` mute, `D` sound, `P` hold to talk, `C` chat.
+- Settings, colour and the volume of each person are remembered on the device.
+
+## Brand & icons
+
+Icons are generated from the SVGs in `web/brand/` — see `web/brand/README.md`.
+Change the SVG, then:
+
+```bash
+./web/scripts/build-icons.sh
+```
+
 ## Configuration
 
 Set environment variables in `docker-compose.yml` or create a `.env` file:
@@ -46,3 +78,9 @@ Set environment variables in `docker-compose.yml` or create a `.env` file:
 ## TLS
 
 For production, place an SSL-terminating reverse proxy (Caddy, Nginx, Traefik) in front of the `voxa-web` service. WebRTC requires HTTPS for microphone access.
+
+Limits against flooding are counted per visitor address. The server takes that
+address from `X-Forwarded-For`, and only when the request comes from a proxy on a
+private network, so every proxy in front of it must pass the header on (the
+included `nginx.conf` does). Behind Cloudflare the visitor's own address is read
+from `CF-Connecting-IP`.

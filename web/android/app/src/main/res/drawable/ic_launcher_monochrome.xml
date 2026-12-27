@@ -4,7 +4,25 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M22,22C41,25 53,41 54,86C46,66 35,54 26,49C23,40 21,31 22,22ZM86,22C67,25 55,41 54,86C62,66 73,54 82,49C85,40 87,31 86,22Z" />
+    <!-- Mark scaled to 52dp wide so it stays inside the 72dp adaptive safe zone. -->
+    <group
+        android:pivotX="24"
+        android:pivotY="24.4"
+        android:scaleX="1.3"
+        android:scaleY="1.3"
+        android:translateX="30"
+        android:translateY="29.6">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="1.2"
+            android:strokeLineJoin="round"
+            android:pathData="M4.6,6.6 L14,6.6 L22.8,42.2 L21.5,42.2 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="1.2"
+            android:strokeLineJoin="round"
+            android:pathData="M43.4,6.6 L34,6.6 L25.2,42.2 L26.5,42.2 Z" />
+    </group>
 </vector>

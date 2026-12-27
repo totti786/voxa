@@ -111,6 +111,48 @@ describe('SignalingClient', () => {
     expect(global.WebSocket).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps handling messages when joining again after a version mismatch', async () => {
+    const onMismatch = vi.fn();
+    const onMessage = vi.fn();
+    client.onVersionMismatch(onMismatch);
+    client.onMessage(onMessage);
+    client.connect();
+    const socket = (i: number) => (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock.results[i].value;
+    socket(0).onmessage({ data: JSON.stringify({ type: 'welcome', version: 99 }) });
+    expect(onMismatch).toHaveBeenCalledWith(99);
+
+    socket(0).onclose();
+    client.connect();
+    socket(1).onmessage({ data: JSON.stringify({ type: 'welcome', version: 1 }) });
+    socket(1).onmessage({ data: JSON.stringify({ type: 'joined', peers: [] }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onMessage).toHaveBeenCalledWith({ type: 'joined', peers: [] });
+  });
+
+  it('identifies this page load with one session id across reconnects', () => {
+    client.connect();
+    const socket = (i: number) => (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock.results[i].value;
+    client.join('room', 'Alice', { color: 3, muted: true });
+    client.join('room', 'Alice');
+    const [first, second] = socket(0).send.mock.calls.map(([data]: [string]) => JSON.parse(data));
+    expect(first).toMatchObject({ color: 3, muted: true });
+    expect(first.session_id).toMatch(/^[a-z0-9]{32}$/);
+    expect(second.session_id).toBe(first.session_id);
+    expect(first.session_id).not.toBe(first.client_id);
+  });
+
+  it('opens a fresh socket when joining again right after leaving', () => {
+    client.connect();
+    const socket = (i: number) => (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock.results[i].value;
+    client.leave();
+    client.flushAndDisconnect();
+    client.connect();
+    expect(global.WebSocket).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(200);
+    expect(socket(0).close).toHaveBeenCalled();
+    expect(socket(1).close).not.toHaveBeenCalled();
+  });
+
   it('clears timers on disconnect', () => {
     client.connect();
     const wsInstance = (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock.results[0].value;

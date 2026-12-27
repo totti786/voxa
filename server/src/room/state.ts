@@ -16,6 +16,8 @@ export interface Peer {
   producer?: Producer;
   consumers: Map<string, Consumer>;
   rtpCapabilities?: RtpCapabilities;
+  sessionId?: string;
+  color?: number;
 }
 
 export interface Room {
@@ -25,8 +27,23 @@ export interface Room {
   peers: Map<string, Peer>;
   createdAt: Date;
   ownerPeerId: string | null;
+  /** Client id of whoever made the room; they own it whenever they are in it. */
+  creatorId?: string;
   bannedUntil: Map<string, number>;
 }
+
+export interface RoomSummary {
+  id: string;
+  peerCount: number;
+  hasPassword: boolean;
+  maxUsers: number;
+  /** Colours of the people inside, so the lobby can show the room without naming anyone. */
+  colors: number[];
+  /** True when no creator is on record, so anyone may clear it once it is empty. */
+  unclaimed: boolean;
+}
+
+export type RemoveRoomResult = 'removed' | 'not_found' | 'room_in_use' | 'not_owner';
 
 interface PersistedRoom {
   id: string;
@@ -34,6 +51,7 @@ interface PersistedRoom {
   maxUsers: number;
   createdAt: string;
   ownerPeerId: string | null;
+  creatorId?: string;
   bannedUntil: Record<string, number>;
 }
 
@@ -69,6 +87,7 @@ class RoomState {
         maxUsers: room.maxUsers,
         createdAt: room.createdAt.toISOString(),
         ownerPeerId: room.ownerPeerId,
+        creatorId: room.creatorId,
         bannedUntil: Object.fromEntries(room.bannedUntil),
       })),
     };
@@ -101,6 +120,7 @@ class RoomState {
           peers: new Map(),
           createdAt: new Date(pr.createdAt),
           ownerPeerId: pr.ownerPeerId ?? null,
+          creatorId: typeof pr.creatorId === 'string' ? pr.creatorId : undefined,
           bannedUntil: new Map(Object.entries(pr.bannedUntil || {}).map(([k, v]) => [k, Number(v)])),
         };
         // Clean expired bans
@@ -120,7 +140,7 @@ class RoomState {
     return this.rooms.get(id);
   }
 
-  createRoom(id: string, password?: string, maxUsers = 10): Room {
+  createRoom(id: string, password?: string, maxUsers = 10, creatorId?: string): Room {
     const room: Room = {
       id,
       password,
@@ -128,6 +148,7 @@ class RoomState {
       peers: new Map(),
       createdAt: new Date(),
       ownerPeerId: null,
+      creatorId,
       bannedUntil: new Map(),
     };
     this.rooms.set(id, room);
@@ -139,6 +160,21 @@ class RoomState {
     const result = this.rooms.delete(id);
     if (result) this.markDirty();
     return result;
+  }
+
+  /** Remove an empty room on behalf of the person who made it. */
+  removeRoom(id: string, clientId: string): RemoveRoomResult {
+    const room = this.rooms.get(id);
+    if (!room) return 'not_found';
+    const allowed = room.creatorId ? room.creatorId === clientId : !room.password;
+    if (!allowed) return 'not_owner';
+    if (room.peers.size > 0) return 'room_in_use';
+    this.deleteRoom(id);
+    return 'removed';
+  }
+
+  findPeerBySession(roomId: string, sessionId: string): Peer | undefined {
+    return this.getPeers(roomId).find((peer) => peer.sessionId === sessionId);
   }
 
   addPeer(roomId: string, peer: Peer): boolean {
@@ -185,6 +221,7 @@ class RoomState {
       speaking: false,
       is_owner: room ? room.ownerPeerId === peer.id : false,
       force_muted: peer.forceMuted || false,
+      color: peer.color,
     };
   }
 
@@ -192,12 +229,14 @@ class RoomState {
     return this.rooms.size;
   }
 
-  getRooms(): Array<{ id: string; peerCount: number; hasPassword: boolean; maxUsers: number }> {
+  getRooms(): RoomSummary[] {
     return Array.from(this.rooms.values()).map((room) => ({
       id: room.id,
       peerCount: room.peers.size,
       hasPassword: !!room.password,
       maxUsers: room.maxUsers,
+      colors: Array.from(room.peers.values(), (peer) => peer.color ?? 0),
+      unclaimed: !room.creatorId && !room.password,
     }));
   }
 
@@ -241,12 +280,14 @@ class RoomState {
     return true;
   }
 
-  clearForceMutedFlags(roomId: string): void {
-    const room = this.rooms.get(roomId);
-    if (!room) return;
-    for (const peer of room.peers.values()) {
+  /** Lift every owner mute in a room. Returns the peers it applied to. */
+  clearForceMutedFlags(roomId: string): string[] {
+    const lifted: string[] = [];
+    for (const peer of this.getPeers(roomId)) {
+      if (peer.forceMuted) lifted.push(peer.id);
       peer.forceMuted = false;
     }
+    return lifted;
   }
 
   /** Flush pending saves immediately (call before shutdown) */

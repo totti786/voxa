@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "mediasoup": "^3.19.21",
+    "mediasoup": "^3.34.1",
     "ws": "^8.16.0"
   },
   "devDependencies": {

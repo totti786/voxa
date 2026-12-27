@@ -20,6 +20,8 @@
   "dependencies": {
     "@capacitor/android": "^6.2.1",
     "@capacitor/core": "^6.2.1",
+    "@fontsource-variable/alexandria": "^6.0.0",
+    "@fontsource-variable/archivo": "^6.0.0",
     "mediasoup-client": "^3.19.0"
   }
 }

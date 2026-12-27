@@ -8,18 +8,25 @@ export interface JoinResult {
   peers?: PeerInfo[];
 }
 
+export interface JoinExtras {
+  sessionId?: string;
+  color?: number;
+  muted?: boolean;
+}
+
 export function joinRoom(
   roomId: string,
   peerId: string,
   displayName: string,
   wsId: string,
   password?: string,
-  banKey = peerId
+  banKey = peerId,
+  extras: JoinExtras = {}
 ): JoinResult {
   let room = roomState.getRoom(roomId);
 
   if (!room) {
-    room = roomState.createRoom(roomId);
+    room = roomState.createRoom(roomId, undefined, undefined, banKey);
   }
 
   if (roomState.isBanned(roomId, banKey)) {
@@ -33,11 +40,13 @@ export function joinRoom(
   const peer: Peer = {
     id: peerId,
     displayName,
-    muted: false,
+    muted: extras.muted ?? false,
     wsId,
     banKey,
     joinedAt: new Date(),
     consumers: new Map(),
+    sessionId: extras.sessionId,
+    color: extras.color,
   };
 
   const added = roomState.addPeer(roomId, peer);
@@ -45,7 +54,8 @@ export function joinRoom(
     return { success: false, error: 'room_full' };
   }
 
-  if (room.ownerPeerId === null || !roomState.getPeer(roomId, room.ownerPeerId)) {
+  const ownerIsHere = room.ownerPeerId !== null && !!roomState.getPeer(roomId, room.ownerPeerId);
+  if (!ownerIsHere || room.creatorId === banKey) {
     roomState.setOwner(roomId, peerId);
   }
 

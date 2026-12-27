@@ -1,862 +1,711 @@
-import { Device } from 'mediasoup-client';
-import type { Transport, Producer, Consumer, DtlsParameters, RtpParameters, RtpCapabilities, IceParameters, IceCandidate, MediaKind } from 'mediasoup-client/types';
-import { SignalingClient, PROTOCOL_VERSION } from './signaling/client.js';
-import { captureAudio, stopCapture, enumerateAudioDevices } from './audio/capture.js';
-import { createAudioGraph, closeAudioGraph, setInputGain, setupMediaSession, teardownMediaSession } from './audio/processing.js';
-import { VADAnalyzer } from './audio/vad.js';
+import { SignalingClient } from './signaling/client.js';
+import { enumerateAudioDevices } from './audio/capture.js';
+import type { AudioDevice } from './audio/capture.js';
+import { setupMediaSession, teardownMediaSession } from './audio/processing.js';
+import { Microphone, microphoneProblem } from './audio/microphone.js';
+import type { MicrophoneProblem } from './audio/microphone.js';
+import { playCue } from './audio/cues.js';
+import type { Cue } from './audio/cues.js';
+import { MediaLink } from './call/media.js';
+import type { LinkQuality } from './call/media.js';
 import { Store } from './state/store.js';
+import { loadPrefs, savePrefs } from './state/prefs.js';
+import type { Prefs } from './state/prefs.js';
 import { startKeepAlive, stopKeepAlive } from './native/keepalive.js';
 import { SERVER_BASE } from './config.js';
-import type { PeerInfo, ServerMessage, RoomSummary, ChatMessage, MessageEntry } from './types.js';
+import { PALETTE_SIZE } from './ui/palette.js';
+import { createRoomError, joinErrorText, noticeForServerError, removeRoomError } from './messages.js';
+import type { ChatEntry, MessageEntry, PeerInfo, RoomSummary, ServerMessage } from './types.js';
 
-export interface AppState {
-  connected: boolean;
-  connecting: boolean;
-  reconnecting: boolean;
-  roomId: string | null;
-  displayName: string;
-  peers: PeerInfo[];
-  localMuted: boolean;
-  localSpeaking: boolean;
-  deafened: boolean;
-  inputGain: number;
-  noiseGateThreshold: number;
-  outputVolume: number;
-  pttEnabled: boolean;
-  pttActive: boolean;
-  rooms: RoomSummary[];
-  roomsLoading: boolean;
-  joinError: string | null;
-  selectedDeviceId: string | null;
-  messages: MessageEntry[];
-  selfPeerId: string | null;
-  localIsOwner: boolean;
-  localForceMuted: boolean;
-  password?: string;
-  audioDegraded: boolean;
-  toast: string | null;
+export type Phase = 'lobby' | 'joining' | 'room';
+export type MicState = 'off' | 'starting' | 'live' | 'lost' | MicrophoneProblem;
+
+export interface JoinError {
+  roomId: string;
+  code: string;
+  text: string;
 }
 
+export interface Notice {
+  id: number;
+  text: string;
+}
+
+export interface AppState {
+  phase: Phase;
+  /** In a room, but the connection dropped and is being restored. */
+  reconnecting: boolean;
+  roomId: string | null;
+  joinedAt: number | null;
+  joinError: JoinError | null;
+  prefs: Prefs;
+  mic: MicState;
+  peers: PeerInfo[];
+  selfPeerId: string | null;
+  localIsOwner: boolean;
+  localMuted: boolean;
+  localForceMuted: boolean;
+  localSpeaking: boolean;
+  /** Talking into a muted microphone, which is worth pointing out. */
+  talkingWhileMuted: boolean;
+  deafened: boolean;
+  pttActive: boolean;
+  soundBlocked: boolean;
+  quality: LinkQuality | null;
+  rooms: RoomSummary[];
+  /** True once any room fetch has come back, so polling never re-shows the loading state. */
+  roomsLoaded: boolean;
+  roomsError: boolean;
+  messages: MessageEntry[];
+  notice: Notice | null;
+  /** Set when a new version is downloaded; calling it reloads into that version. */
+  applyUpdate: (() => void) | null;
+}
+
+/** Things that happen once, rather than state to keep. */
+export type AppEvent =
+  | { type: 'reaction'; peerId: string; emoji: string }
+  | { type: 'said'; peerId: string; text: string };
+
+const SELF = 'self';
+const ROOM_POLL_MS = 5000;
+const JOIN_TIMEOUT_MS = 10_000;
+const SPEECH_POLL_MS = 50;
+const QUALITY_POLL_MS = 4000;
+const MUTED_TALK_MS = 700;
+const NOTICE_MS = 5000;
+const MAX_MESSAGES = 300;
+const JOIN_REFUSALS = new Set(['wrong_password', 'room_full', 'banned', 'invalid_message', 'join_failed']);
+
 export function createAppState(): Store<AppState> {
+  const prefs = loadPrefs(PALETTE_SIZE);
   return new Store<AppState>({
-    connected: false,
-    connecting: false,
+    phase: 'lobby',
     reconnecting: false,
     roomId: null,
-    displayName: '',
-    peers: [],
-    localMuted: false,
-    localSpeaking: false,
-    deafened: false,
-    inputGain: 1.0,
-    noiseGateThreshold: -45,
-    outputVolume: 1.0,
-    pttEnabled: false,
-    pttActive: false,
-    rooms: [],
-    roomsLoading: false,
+    joinedAt: null,
     joinError: null,
-    selectedDeviceId: null,
-    messages: [],
+    prefs,
+    mic: 'off',
+    peers: [],
     selfPeerId: null,
     localIsOwner: false,
+    localMuted: prefs.joinMuted,
     localForceMuted: false,
-    audioDegraded: false,
-    toast: null,
+    localSpeaking: false,
+    talkingWhileMuted: false,
+    deafened: false,
+    pttActive: false,
+    soundBlocked: false,
+    quality: null,
+    rooms: [],
+    roomsLoaded: false,
+    roomsError: false,
+    messages: [],
+    notice: null,
+    applyUpdate: null,
   });
 }
 
 export class VoiceApp {
-  store: Store<AppState>;
-  signaling: SignalingClient;
-  device: Device | null = null;
-  sendTransport: Transport | null = null;
-  recvTransport: Transport | null = null;
-  producer: Producer | null = null;
-  consumers = new Map<string, Consumer>();
-  localStream: MediaStream | null = null;
-  audioGraph: ReturnType<typeof createAudioGraph> | null = null;
-  vad: VADAnalyzer | null = null;
-  vadInterval: ReturnType<typeof setInterval> | null = null;
-  fetchRoomsInterval: ReturnType<typeof setInterval> | null = null;
-  remoteAudioElements = new Map<string, HTMLAudioElement>();
-  peerVolumes = new Map<string, number>();
-  private localAudioSetup = false;
+  readonly store: Store<AppState>;
+  readonly signaling: SignalingClient;
+  readonly media: MediaLink;
+  readonly microphone = new Microphone();
+
+  private password: string | undefined;
+  /** A join has been sent and not answered, so the next refusal belongs to it. */
+  private awaitingJoin = false;
+  private joinTimer: ReturnType<typeof setTimeout> | null = null;
+  private roomsTimer: ReturnType<typeof setInterval> | null = null;
+  private speechTimer: ReturnType<typeof setInterval> | null = null;
+  private qualityTimer: ReturnType<typeof setInterval> | null = null;
+  private noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  private mutedTalkMs = 0;
+  private nextId = 1;
   private wakeLock: WakeLockSentinel | null = null;
-  private freqData: Uint8Array<ArrayBuffer> | null = null;
-  private readonly TRANSPORT_TIMEOUT_MS = 10000;
-  private readonly TRANSPORT_MAX_RETRIES = 3;
-  private transportRetryCount: Partial<Record<'send' | 'recv', number>> = {};
-  private pendingProduceCallbacks: Array<(data: { id: string }) => void> = [];
-  private pendingConsumers: Array<{ consumerId: string; producerId: string; peerId: string; kind: string; rtpParameters: unknown }> = [];
-  private pendingTransportConnect: Partial<Record<'send' | 'recv', { callback: () => void; errback: (error: Error) => void; timeoutId: ReturnType<typeof setTimeout> }>> = {};
-  private pKeyPttActive = false;
-  private bgAudio: HTMLAudioElement | null = null;
+  private keepAwakeAudio: HTMLAudioElement | null = null;
+  private listeners = new Set<(event: AppEvent) => void>();
 
   constructor(signalingUrl: string) {
     this.store = createAppState();
     this.signaling = new SignalingClient(signalingUrl);
-    this.setupSignalingHandlers();
+    this.media = new MediaLink(this.signaling, {
+      onFailed: () => {
+        if (this.state.phase === 'room') this.signaling.reconnect();
+      },
+      onSoundBlocked: () => this.store.setState({ soundBlocked: true }),
+    });
+    this.microphone.onLost = () => void this.recoverMicrophone();
+
+    this.signaling.onMessage((msg) => this.handleServerMessage(msg));
+    this.signaling.onConnect(() => this.sendJoin());
+    this.signaling.onDisconnect(() => this.handleDisconnect());
+    this.signaling.onVersionMismatch(() => this.failJoin('version'));
   }
 
-  async enumerateAudioDevices() {
-    return enumerateAudioDevices();
+  private get state(): AppState {
+    return this.store.getState();
   }
+
+  /** Listen for reactions and spoken-up chat. Returns the way to stop. */
+  onEvent(listener: (event: AppEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  // ── Rooms ────────────────────────────────────────────────────────────────
 
   async fetchRooms(): Promise<void> {
-    this.store.setState({ roomsLoading: true });
     try {
       const res = await fetch(`${SERVER_BASE}/api/rooms`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const rooms: RoomSummary[] = await res.json();
-      this.store.setState({ rooms, roomsLoading: false });
-    } catch (err) {
-      console.error('Failed to fetch rooms:', err);
-      this.store.setState({ roomsLoading: false });
+      this.store.setState({ rooms: (await res.json()) as RoomSummary[], roomsLoaded: true, roomsError: false });
+    } catch {
+      this.store.setState({ roomsLoaded: true, roomsError: true });
     }
   }
 
-  startFetchRoomsLoop(): void {
-    if (this.fetchRoomsInterval) return;
-    this.fetchRoomsInterval = setInterval(() => this.fetchRooms(), 5000);
+  /** Keep the room list fresh, but only while someone is looking at it. */
+  startRoomPolling(): void {
+    if (this.roomsTimer) return;
+    void this.fetchRooms();
+    this.roomsTimer = setInterval(() => {
+      if (!document.hidden && this.state.phase === 'lobby') void this.fetchRooms();
+    }, ROOM_POLL_MS);
   }
 
-  stopFetchRoomsLoop(): void {
-    if (this.fetchRoomsInterval) {
-      clearInterval(this.fetchRoomsInterval);
-      this.fetchRoomsInterval = null;
-    }
+  /** Create a room. Resolves to null, or to what went wrong in words. */
+  async createRoom(roomId: string, password: string, maxUsers: number): Promise<string | null> {
+    const body = { roomId, password: password || undefined, maxUsers };
+    const error = await this.request('POST', '/api/rooms', body, createRoomError);
+    if (!error) this.setPrefs({ madeRooms: [...this.state.prefs.madeRooms.filter((id) => id !== roomId), roomId].slice(-50) });
+    return error;
   }
 
-  private setupSignalingHandlers(): void {
-    this.signaling.onMessage((msg) => this.handleServerMessage(msg));
-    this.signaling.onConnect(() => {
-      const wasConnecting = this.store.getState().connecting;
-      this.store.setState({ connected: true, connecting: false, reconnecting: false });
-      if (wasConnecting) return;
-      const state = this.store.getState();
-      if (state.roomId && state.displayName) {
-        this.signaling.join(state.roomId, state.displayName, state.password);
-      }
-    });
-    this.signaling.onDisconnect(() => {
-      this.store.setState({ connected: false });
-      this.cleanupCall();
-    });
-    this.signaling.onReconnecting(() => {
-      this.store.setState({ reconnecting: true });
-    });
-    this.signaling.onVersionMismatch((serverVersion) => {
-      this.store.setState({
-        connecting: false,
-        connected: false,
-        joinError: `Client/server version mismatch. Please refresh the page. (Client: ${PROTOCOL_VERSION}, Server: ${serverVersion})`,
-      });
-    });
+  /** Whether this device made a room, and so may remove it. The server has the last word. */
+  madeRoom(roomId: string): boolean {
+    return this.state.prefs.madeRooms.includes(roomId);
   }
 
-  async join(roomId: string, displayName: string, password?: string): Promise<void> {
-    this.store.setState({ connecting: true, roomId, displayName, joinError: null, password });
-    localStorage.setItem('voxa-username', displayName);
-    this.requestWakeLock();
-    this.startBackgroundAudio();
-    startKeepAlive();
-    this.signaling.connect();
-    const TIMEOUT_MS = 10000;
-    const POLL_MS = 50;
-    const maxAttempts = TIMEOUT_MS / POLL_MS;
+  async removeRoom(roomId: string): Promise<string | null> {
+    const error = await this.request('DELETE', `/api/rooms/${encodeURIComponent(roomId)}`, {}, removeRoomError);
+    if (!error) this.store.setState({ rooms: this.state.rooms.filter((room) => room.id !== roomId) });
+    return error;
+  }
+
+  private async request(
+    method: string,
+    path: string,
+    body: Record<string, unknown>,
+    explain: (code: string) => string
+  ): Promise<string | null> {
     try {
-      await new Promise<void>((resolve, reject) => {
-        let attempts = 0;
-        const check = () => {
-          if (this.store.getState().connected) {
-            resolve();
-          } else if (attempts++ > maxAttempts) {
-            this.signaling.disconnect();
-            this.store.setState({ connecting: false, roomId: null, joinError: 'Connection timed out. Please try again.' });
-            reject(new Error('Connection timed out'));
-          } else {
-            setTimeout(check, POLL_MS);
-          }
-        };
-        check();
+      const res = await fetch(`${SERVER_BASE}${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...body, client_id: this.signaling.clientId }),
       });
-      this.signaling.join(roomId, displayName, password);
-      setupMediaSession(roomId);
-    } catch (err) {
-      console.error('[JOIN] Failed:', err);
+      if (res.ok) return null;
+      const answer = (await res.json().catch(() => ({}))) as { error?: string };
+      return explain(answer.error ?? '');
+    } catch {
+      return explain('unreachable');
     }
+  }
+
+  // ── Joining and leaving ──────────────────────────────────────────────────
+
+  join(roomId: string, password?: string): void {
+    if (this.state.phase !== 'lobby' || !this.state.prefs.name.trim()) return;
+    this.password = password;
+    this.store.setState({ phase: 'joining', roomId, joinError: null, notice: null });
+    this.joinTimer = setTimeout(() => this.failJoin('unreachable'), JOIN_TIMEOUT_MS);
+
+    // Asked for here because browsers tie these to the tap that got us here.
+    void this.startMicrophone();
+    void this.requestWakeLock();
+    this.startKeepAwakeAudio();
+    void startKeepAlive();
+    this.signaling.connect();
   }
 
   leave(): void {
-    teardownMediaSession();
+    if (this.state.phase === 'lobby') return;
     this.signaling.leave();
     this.signaling.flushAndDisconnect();
-    this.cleanupCall();
+    this.endCall();
+  }
+
+  private sendJoin(): void {
+    const { roomId, prefs, localMuted } = this.state;
+    if (!roomId) return;
+    this.awaitingJoin = true;
+    this.signaling.join(roomId, prefs.name.trim(), { password: this.password, color: prefs.color, muted: localMuted });
+  }
+
+  private failJoin(code: string): void {
+    const roomId = this.state.roomId ?? '';
+    this.signaling.disconnect();
+    this.endCall();
+    this.store.setState({ joinError: { roomId, code, text: joinErrorText(code, roomId) } });
+  }
+
+  private endCall(): void {
+    this.clearJoinTimer();
+    this.awaitingJoin = false;
+    this.password = undefined;
+    this.media.close();
+    this.microphone.stop();
+    this.stopTimers();
     this.releaseWakeLock();
-    this.stopBackgroundAudio();
-    stopKeepAlive();
-    this.store.setState({ roomId: null, peers: [], connected: false, messages: [], selfPeerId: null, localIsOwner: false, localForceMuted: false, password: undefined });
+    this.stopKeepAwakeAudio();
+    void stopKeepAlive();
+    teardownMediaSession();
+    this.store.setState({
+      phase: 'lobby',
+      reconnecting: false,
+      roomId: null,
+      joinedAt: null,
+      mic: 'off',
+      peers: [],
+      selfPeerId: null,
+      localIsOwner: false,
+      localMuted: this.state.prefs.joinMuted,
+      localForceMuted: false,
+      localSpeaking: false,
+      talkingWhileMuted: false,
+      deafened: false,
+      pttActive: false,
+      soundBlocked: false,
+      quality: null,
+      messages: [],
+    });
+    void this.fetchRooms();
   }
 
-  sendChat(text: string): void {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    this.signaling.sendChat(trimmed);
-    const ownPeerId = this.store.getState().peers.find((p) => p.display_name === this.store.getState().displayName)?.id || 'self';
-    const msg: ChatMessage = {
-      type: 'chat',
-      peer_id: ownPeerId,
-      text: trimmed,
-      timestamp: Date.now(),
-    };
-    this.store.setState({ messages: [...this.store.getState().messages, msg] });
+  private handleDisconnect(): void {
+    this.awaitingJoin = false;
+    this.media.close();
+    if (this.state.phase === 'room') this.store.setState({ reconnecting: true, localSpeaking: false, quality: null });
   }
 
-  setMute(muted: boolean): void {
-    if (!muted && this.store.getState().localForceMuted) {
+  private clearJoinTimer(): void {
+    if (this.joinTimer) clearTimeout(this.joinTimer);
+    this.joinTimer = null;
+  }
+
+  private stopTimers(): void {
+    if (this.speechTimer) clearInterval(this.speechTimer);
+    if (this.qualityTimer) clearInterval(this.qualityTimer);
+    this.speechTimer = null;
+    this.qualityTimer = null;
+  }
+
+  // ── Microphone ───────────────────────────────────────────────────────────
+
+  /** Open the microphone: for a check in the lobby, or for the call itself. */
+  async startMicrophone(): Promise<void> {
+    if (this.microphone.active && this.state.mic === 'live') {
+      await this.media.setTrack(this.microphone.track);
       return;
     }
-    this.store.setState({ localMuted: muted });
+    this.store.setState({ mic: 'starting' });
+    try {
+      // Left, stopped the check or started again in the meantime: not ours to finish.
+      if (!(await this.microphone.start(this.state.prefs))) return;
+      this.store.setState({ mic: 'live' });
+      await this.media.setTrack(this.microphone.track);
+      this.syncSending();
+    } catch (err) {
+      console.warn('[AUDIO] Microphone unavailable:', err);
+      this.store.setState({ mic: microphoneProblem(err) });
+      // Without a microphone you can still listen, and others should see you're silent.
+      if (!this.state.localMuted) this.setMuteState(true);
+    }
+  }
+
+  stopMicrophoneCheck(): void {
+    if (this.state.phase !== 'lobby') return;
+    this.microphone.stop();
+    this.store.setState({ mic: 'off' });
+  }
+
+  private async recoverMicrophone(): Promise<void> {
+    this.store.setState({ mic: 'lost', localSpeaking: false });
+    if (this.state.phase === 'lobby') return;
+    // On a phone the system takes the microphone while Voxa is in the background;
+    // reopening it only works once the app is back in front.
+    if (document.hidden) return;
+    await this.startMicrophone();
+    if (this.state.mic === 'live') this.notify('Your microphone was disconnected, so Voxa switched to another one.');
+  }
+
+  async handleForegroundResume(): Promise<void> {
+    if (this.state.phase === 'lobby') return;
+    void this.requestWakeLock();
+    await this.microphone.resume().catch(() => {});
+    if (!this.microphone.active && this.state.mic !== 'starting') await this.startMicrophone();
+  }
+
+  async listDevices(askForNames = false): Promise<AudioDevice[]> {
+    try {
+      return await enumerateAudioDevices(askForNames);
+    } catch {
+      return [];
+    }
+  }
+
+  /** Change remembered settings and apply them straight away, mid-call included. */
+  setPrefs(patch: Partial<Prefs>): void {
+    const before = this.state.prefs;
+    const prefs = { ...before, ...patch };
+    this.store.setState({ prefs });
+    savePrefs(prefs);
+
+    const changed = (...keys: Array<keyof Prefs>) => keys.some((key) => before[key] !== prefs[key]);
+    if (changed('deviceId', 'echoCancellation', 'noiseSuppression', 'autoGainControl')) {
+      if (this.microphone.active) void this.restartMicrophone();
+    } else if (changed('gain', 'thresholdDb', 'gate')) {
+      this.microphone.tune(prefs);
+    }
+    if (changed('speakerId')) this.media.setSpeaker(prefs.speakerId);
+    if (changed('outputVolume')) this.media.setOutputVolume(prefs.outputVolume);
+    if (changed('pushToTalk')) {
+      this.store.setState({ pttActive: false });
+      this.syncSending();
+    }
+    if (changed('joinMuted') && this.state.phase === 'lobby') this.store.setState({ localMuted: prefs.joinMuted });
+  }
+
+  private async restartMicrophone(): Promise<void> {
+    this.microphone.stop();
+    this.store.setState({ mic: 'off' });
+    await this.startMicrophone();
+  }
+
+  // ── Talking ──────────────────────────────────────────────────────────────
+
+  setMute(muted: boolean): void {
+    if (!muted && this.state.localForceMuted) {
+      this.notify('The room owner muted you. They can lift it.');
+      return;
+    }
+    if (!muted && this.state.phase === 'room' && !this.microphone.active) {
+      void this.startMicrophone().then(() => {
+        if (this.state.mic === 'live') this.setMuteState(false);
+      });
+      return;
+    }
+    this.setMuteState(muted);
+    this.cue(muted ? 'mute' : 'unmute');
+  }
+
+  private setMuteState(muted: boolean): void {
+    this.store.setState({ localMuted: muted, talkingWhileMuted: false });
     this.signaling.setMute(muted);
-    this.syncOutgoingAudioState();
+    this.syncSending();
   }
 
-  kickPeer(peerId: string): void {
-    this.signaling.kickPeer(peerId);
+  /** Hold or release push to talk. */
+  setPttActive(active: boolean): void {
+    if (active === this.state.pttActive || (active && !this.state.prefs.pushToTalk)) return;
+    this.store.setState({ pttActive: active });
+    this.syncSending();
   }
 
-  forceMutePeer(peerId: string, muted: boolean): void {
-    this.signaling.forceMute(peerId, muted);
+  private get canSend(): boolean {
+    const { localMuted, prefs, pttActive } = this.state;
+    return !localMuted && (!prefs.pushToTalk || pttActive);
+  }
+
+  private syncSending(): void {
+    this.media.setSending(this.canSend);
+    if (!this.canSend) this.setSpeaking(false);
+  }
+
+  private setSpeaking(speaking: boolean): void {
+    if (speaking === this.state.localSpeaking) return;
+    this.store.setState({ localSpeaking: speaking });
+    this.signaling.setSpeaking(speaking);
+  }
+
+  private pollSpeech(): void {
+    const talking = this.microphone.detectSpeech();
+    if (this.canSend) this.setSpeaking(talking);
+
+    this.mutedTalkMs = talking && this.state.localMuted ? this.mutedTalkMs + SPEECH_POLL_MS : 0;
+    const talkingWhileMuted = this.mutedTalkMs >= MUTED_TALK_MS;
+    if (talkingWhileMuted !== this.state.talkingWhileMuted) this.store.setState({ talkingWhileMuted });
   }
 
   setDeafen(deafened: boolean): void {
     this.store.setState({ deafened });
-    this.remoteAudioElements.forEach((el) => {
-      el.muted = deafened;
+    this.media.setDeafened(deafened);
+  }
+
+  unblockSound(): void {
+    this.store.setState({ soundBlocked: false });
+    this.media.playAll();
+  }
+
+  /** How open a voice is right now, 0–1. Read on every frame by whoever draws it. */
+  voiceLevel(peerId: string): number {
+    if (peerId === SELF) return this.state.phase === 'lobby' || this.canSend ? this.microphone.level() : 0;
+    const peer = this.state.peers.find((p) => p.id === peerId);
+    if (!peer || peer.muted) return 0;
+    // Browsers that can't report levels still show who is talking.
+    return this.media.level(peerId) ?? (peer.speaking ? 0.6 : 0);
+  }
+
+  // ── Other people ─────────────────────────────────────────────────────────
+
+  personVolume(name: string): number {
+    const volume = this.state.prefs.personVolumes[name];
+    return typeof volume === 'number' ? volume : 1;
+  }
+
+  setPersonVolume(peerId: string, volume: number): void {
+    const peer = this.state.peers.find((p) => p.id === peerId);
+    if (!peer) return;
+    this.media.setPeerVolume(peerId, volume);
+    this.setPrefs({ personVolumes: { ...this.state.prefs.personVolumes, [peer.display_name]: volume } });
+  }
+
+  removePerson(peerId: string): void {
+    this.signaling.kickPeer(peerId);
+  }
+
+  forceMute(peerId: string, muted: boolean): void {
+    this.signaling.forceMute(peerId, muted);
+  }
+
+  react(emoji: string): void {
+    this.signaling.sendReaction(emoji);
+    this.emit({ type: 'reaction', peerId: SELF, emoji });
+  }
+
+  sendChat(text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed || this.state.phase !== 'room') return;
+    const { prefs } = this.state;
+    this.signaling.sendChat(trimmed);
+    this.addMessage({
+      type: 'chat',
+      id: this.nextId++,
+      peerId: SELF,
+      name: prefs.name.trim(),
+      color: prefs.color,
+      mine: true,
+      text: trimmed,
+      timestamp: Date.now(),
+      failed: this.state.reconnecting,
     });
-    this.consumers.forEach((consumer) => {
-      if (deafened) {
-        consumer.pause();
-      } else {
-        consumer.resume();
+    this.emit({ type: 'said', peerId: SELF, text: trimmed });
+  }
+
+  // ── Messages from the server ─────────────────────────────────────────────
+
+  private async handleServerMessage(msg: ServerMessage): Promise<void> {
+    if (await this.media.handle(msg)) return;
+    const { peers, selfPeerId } = this.state;
+    const updatePeer = (id: string, patch: Partial<PeerInfo>) =>
+      this.store.setState({ peers: this.state.peers.map((p) => (p.id === id ? { ...p, ...patch } : p)) });
+
+    switch (msg.type) {
+      case 'joined':
+        this.handleJoined(msg.peers, msg.self_peer_id, msg.is_owner);
+        break;
+      case 'peer_joined':
+        this.adoptVolume(msg.peer);
+        this.store.setState({ peers: [...peers.filter((p) => p.id !== msg.peer.id), msg.peer] });
+        this.addSystemMessage(`${msg.peer.display_name} joined`);
+        this.cue('join');
+        break;
+      case 'peer_left': {
+        const peer = peers.find((p) => p.id === msg.peer_id);
+        this.media.dropPeer(msg.peer_id);
+        if (!peer) break;
+        this.store.setState({ peers: peers.filter((p) => p.id !== msg.peer_id) });
+        this.addSystemMessage(`${peer.display_name} ${msg.reason === 'kicked' ? 'was removed' : 'left'}`);
+        this.cue('leave');
+        break;
       }
-    });
-  }
-
-  setInputGain(gain: number): void {
-    this.store.setState({ inputGain: gain });
-    if (this.audioGraph) {
-      setInputGain(this.audioGraph, gain);
-    }
-  }
-
-  setNoiseGateThreshold(thresholdDb: number): void {
-    this.store.setState({ noiseGateThreshold: thresholdDb });
-    if (this.vad) {
-      this.vad = new VADAnalyzer(this.audioGraph!.analyzer, {
-        thresholdDb,
-        hysteresisDb: 6,
-        smoothingFrames: 3,
-      });
-    }
-  }
-
-  setOutputVolume(volume: number): void {
-    this.store.setState({ outputVolume: volume });
-    this.remoteAudioElements.forEach((el, peerId) => {
-      const peerVol = this.peerVolumes.get(peerId) ?? 1;
-      el.volume = volume * peerVol;
-    });
-  }
-
-  setPeerVolume(peerId: string, volume: number): void {
-    this.peerVolumes.set(peerId, volume);
-    const el = this.remoteAudioElements.get(peerId);
-    if (el) {
-      const masterVol = this.store.getState().outputVolume;
-      el.volume = masterVol * volume;
-    }
-  }
-
-  private syncOutgoingAudioState(): void {
-    if (!this.producer) return;
-
-    const state = this.store.getState();
-    const shouldSend = !state.localMuted && (!state.pttEnabled || state.pttActive);
-
-    if (shouldSend && this.producer.paused) {
-      this.producer.resume();
-    } else if (!shouldSend && !this.producer.paused) {
-      this.producer.pause();
-    }
-  }
-
-  togglePtt(): void {
-    const state = this.store.getState();
-    const next = !state.pttEnabled;
-    if (!next && state.pttActive) {
-      // Disabling PTT while actively holding: clear speaking state
-      this.store.setState({ localSpeaking: false });
-      this.signaling.setSpeaking(false);
-    }
-    this.store.setState({ pttEnabled: next, pttActive: false });
-    this.syncOutgoingAudioState();
-  }
-
-  setPttActive(active: boolean): void {
-    const state = this.store.getState();
-    if (!active && state.pttEnabled && state.localSpeaking) {
-      this.store.setState({ localSpeaking: false });
-      this.signaling.setSpeaking(false);
-    }
-    this.store.setState({ pttActive: active });
-    this.syncOutgoingAudioState();
-  }
-
-  setPttActiveFromKey(active: boolean): void {
-    this.pKeyPttActive = active;
-    const state = this.store.getState();
-    if (active && !state.pttEnabled) {
-      this.store.setState({ pttEnabled: true });
-    }
-    this.setPttActive(active);
-  }
-
-  isPKeyPttActive(): boolean {
-    return this.pKeyPttActive;
-  }
-
-  async handleForegroundResume(): Promise<void> {
-    // Resume AudioContext if suspended (mobile battery save)
-    if (this.audioGraph?.context.state === 'suspended') {
-      try {
-        await this.audioGraph.context.resume();
-      } catch (err) {
-        console.error('[AUDIO] Failed to resume AudioContext:', err);
-      }
-    }
-
-    // Check if the mic track was killed while backgrounded (onended may not fire on all devices)
-    if (this.localAudioSetup && this.localStream) {
-      const track = this.localStream.getAudioTracks()[0];
-      if (!track || track.readyState === 'ended') {
-        console.warn('[AUDIO] Mic track dead on resume — flagging for re-capture');
-        this.localAudioSetup = false;
-      }
-    }
-
-    // If the mic track was killed while backgrounded, re-capture it
-    if (!this.localAudioSetup && this.store.getState().connected) {
-      console.log('[AUDIO] Re-initializing microphone after background kill');
-      await this.setupLocalAudio();
-      if (this.producer && this.localStream) {
-        const track =
-          this.audioGraph?.outputStream.getAudioTracks()[0] ??
-          this.localStream.getAudioTracks()[0];
-        if (track && track.readyState === 'live') {
-          try {
-            await this.producer.replaceTrack({ track });
-            this.store.setState({ audioDegraded: false, toast: null });
-            this.syncOutgoingAudioState();
-          } catch (err) {
-            console.error('[AUDIO] Failed to replace track on producer:', err);
-            // Fall back: close old producer and create new one
-            this.producer.close();
-            this.producer = null;
-            await this.produceAudio();
-            this.store.setState({ audioDegraded: false, toast: null });
-          }
-        }
-      }
-    }
-  }
-
-  async requestWakeLock(): Promise<void> {
-    if ('wakeLock' in navigator) {
-      try {
-        const lock = await (navigator as any).wakeLock.request('screen');
-        lock.addEventListener('release', () => {
-          console.log('[WAKE LOCK] Screen wake lock released');
+      case 'peer_mute':
+        updatePeer(msg.peer_id, msg.muted ? { muted: true, speaking: false } : { muted: false });
+        break;
+      case 'peer_speaking':
+        updatePeer(msg.peer_id, { speaking: msg.speaking });
+        break;
+      case 'ownership_changed': {
+        const mine = msg.peer_id === selfPeerId;
+        const owner = peers.find((p) => p.id === msg.peer_id);
+        this.store.setState({
+          localIsOwner: mine,
+          peers: peers.map((p) => ({ ...p, is_owner: p.id === msg.peer_id })),
         });
-        this.wakeLock = lock;
-        console.log('[WAKE LOCK] Screen wake lock acquired');
-      } catch (err) {
-        console.error('[WAKE LOCK] Failed to acquire wake lock:', err);
+        if (mine || owner) this.addSystemMessage(mine ? 'You run this room now' : `${owner?.display_name} runs this room now`);
+        break;
       }
+      case 'peer_force_muted':
+        if (msg.peer_id === selfPeerId) this.handleForceMuted(msg.muted);
+        else updatePeer(msg.peer_id, { force_muted: msg.muted });
+        break;
+      case 'chat': {
+        const author = peers.find((p) => p.id === msg.peer_id);
+        if (!author) break;
+        this.addMessage({
+          type: 'chat',
+          id: this.nextId++,
+          peerId: author.id,
+          name: author.display_name,
+          color: author.color ?? 0,
+          mine: false,
+          text: msg.text,
+          timestamp: msg.timestamp,
+        });
+        this.emit({ type: 'said', peerId: author.id, text: msg.text });
+        this.cue('message');
+        break;
+      }
+      case 'reaction':
+        this.emit({ type: 'reaction', peerId: msg.peer_id, emoji: msg.emoji });
+        break;
+      case 'kicked':
+        this.failJoin('kicked');
+        break;
+      case 'error':
+        this.handleServerError(msg.message);
+        break;
     }
   }
 
-  private startBackgroundAudio(): void {
-    if (this.bgAudio) return;
+  private handleJoined(peers: PeerInfo[], selfPeerId: string, isOwner: boolean): void {
+    const { roomId, phase } = this.state;
+    if (!roomId || phase === 'lobby') return;
+    this.clearJoinTimer();
+    this.awaitingJoin = false;
+    peers.forEach((peer) => this.adoptVolume(peer));
+    this.media.setOutputVolume(this.state.prefs.outputVolume);
+    this.media.setSpeaker(this.state.prefs.speakerId);
+    this.media.setDeafened(this.state.deafened);
+    this.store.setState({
+      phase: 'room',
+      reconnecting: false,
+      joinedAt: this.state.joinedAt ?? Date.now(),
+      peers,
+      selfPeerId,
+      localIsOwner: isOwner,
+    });
+    // A server from before mute was part of joining needs telling separately.
+    if (this.state.localMuted) this.signaling.setMute(true);
+    this.syncSending();
+
+    if (phase === 'room') return;
+    setupMediaSession(roomId, {
+      toggleMute: () => this.setMute(!this.state.localMuted),
+      leave: () => this.leave(),
+    });
+    this.speechTimer = setInterval(() => this.pollSpeech(), SPEECH_POLL_MS);
+    this.qualityTimer = setInterval(() => void this.pollQuality(), QUALITY_POLL_MS);
+    this.cue('join');
+  }
+
+  private adoptVolume(peer: PeerInfo): void {
+    this.media.setPeerVolume(peer.id, this.personVolume(peer.display_name));
+  }
+
+  private handleForceMuted(muted: boolean): void {
+    this.store.setState({ localForceMuted: muted });
+    // Being allowed to speak again must never switch the microphone on by itself.
+    this.setMuteState(true);
+    this.notify(muted ? 'The room owner muted you.' : 'You can unmute yourself again.');
+  }
+
+  private handleServerError(code: string): void {
+    if (this.awaitingJoin && JOIN_REFUSALS.has(code)) {
+      this.failJoin(code);
+      return;
+    }
+    if (code === 'chat_rate_limited') this.markLastMessageFailed();
+    const text = noticeForServerError(code);
+    if (text) this.notify(text);
+    else console.warn('[SERVER]', code);
+  }
+
+  private async pollQuality(): Promise<void> {
+    if (document.hidden || this.state.reconnecting) return;
+    const quality = await this.media.quality().catch(() => null);
+    const before = this.state.quality;
+    if (quality?.rttMs !== before?.rttMs || quality?.loss !== before?.loss) this.store.setState({ quality });
+  }
+
+  // ── Chat log, notices and cues ───────────────────────────────────────────
+
+  private addMessage(entry: MessageEntry): void {
+    this.store.setState({ messages: [...this.state.messages, entry].slice(-MAX_MESSAGES) });
+  }
+
+  private addSystemMessage(text: string): void {
+    this.addMessage({ type: 'system', id: this.nextId++, text, timestamp: Date.now() });
+  }
+
+  private markLastMessageFailed(): void {
+    const { messages } = this.state;
+    const last = [...messages].reverse().find((m): m is ChatEntry => m.type === 'chat' && m.mine);
+    if (last) this.store.setState({ messages: messages.map((m) => (m === last ? { ...last, failed: true } : m)) });
+  }
+
+  notify(text: string): void {
+    const notice = { id: this.nextId++, text };
+    this.store.setState({ notice });
+    if (this.noticeTimer) clearTimeout(this.noticeTimer);
+    this.noticeTimer = setTimeout(() => {
+      if (this.state.notice?.id === notice.id) this.store.setState({ notice: null });
+    }, NOTICE_MS);
+  }
+
+  private cue(cue: Cue): void {
+    if (this.state.prefs.cues && this.state.phase === 'room' && !this.state.deafened) playCue(cue);
+  }
+
+  private emit(event: AppEvent): void {
+    this.listeners.forEach((listener) => listener(event));
+  }
+
+  // ── Keeping a phone awake ────────────────────────────────────────────────
+
+  private async requestWakeLock(): Promise<void> {
+    if (!('wakeLock' in navigator) || (this.wakeLock && !this.wakeLock.released)) return;
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      if (this.state.phase === 'lobby') void lock.release();
+      else this.wakeLock = lock;
+    } catch {
+      // Refused on low battery. The call works without it.
+    }
+  }
+
+  private releaseWakeLock(): void {
+    void this.wakeLock?.release();
+    this.wakeLock = null;
+  }
+
+  /** Looping near-silence, so mobile browsers treat the page as playing audio. */
+  private startKeepAwakeAudio(): void {
+    if (this.keepAwakeAudio) return;
     const el = document.createElement('audio');
     el.src = '/silence.wav';
     el.loop = true;
     el.volume = 0.01;
     el.setAttribute('playsinline', 'true');
     el.play()?.catch(() => {});
-    this.bgAudio = el;
+    this.keepAwakeAudio = el;
   }
 
-  private stopBackgroundAudio(): void {
-    if (this.bgAudio) {
-      this.bgAudio.pause();
-      this.bgAudio.src = '';
-      this.bgAudio = null;
-    }
-  }
-
-  releaseWakeLock(): void {
-    if (this.wakeLock) {
-      this.wakeLock.release();
-      this.wakeLock = null;
-    }
-  }
-
-  getFrequencyData(): Uint8Array | null {
-    if (!this.audioGraph?.analyzer) return null;
-    if (!this.freqData) {
-      this.freqData = new Uint8Array(this.audioGraph.analyzer.frequencyBinCount);
-    }
-    this.audioGraph.analyzer.getByteFrequencyData(this.freqData);
-    return this.freqData;
-  }
-
-  private async setupLocalAudio(): Promise<void> {
-    if (this.localAudioSetup) return;
-    this.localAudioSetup = true;
-    try {
-      const deviceId = this.store.getState().selectedDeviceId;
-      this.localStream = await captureAudio(deviceId ? { deviceId } : {});
-
-      // Detect when the mic track is killed by the OS (mobile backgrounding)
-      const audioTrack = this.localStream.getAudioTracks()[0];
-      if (audioTrack) {
-        audioTrack.onended = () => {
-          console.warn('[AUDIO] Microphone track ended (OS background kill)');
-          this.localAudioSetup = false;
-          this.store.setState({ audioDegraded: true, toast: 'Microphone disconnected — tap to re-enable when ready' });
-        };
-      }
-    } catch (err) {
-      console.error('[AUDIO] Failed to get microphone:', err);
-      this.localAudioSetup = false;
-      alert('Microphone access is required. Please allow microphone access and try again.');
-      return;
-    }
-    this.audioGraph = createAudioGraph(this.localStream);
-    try {
-      if (this.audioGraph.context.state !== 'running') {
-        await this.audioGraph.context.resume();
-      }
-    } catch (err) {
-      console.error('[AUDIO] Failed to start audio processing graph, falling back to raw track:', err);
-      closeAudioGraph(this.audioGraph);
-      this.audioGraph = null;
-      this.store.setState({ audioDegraded: true, toast: 'Audio processing unavailable — using raw microphone' });
-    }
-
-    if (this.audioGraph) {
-      this.vad = new VADAnalyzer(this.audioGraph.analyzer, {
-        thresholdDb: this.store.getState().noiseGateThreshold,
-      });
-    } else {
-      this.vad = null;
-    }
-
-    this.vadInterval = setInterval(() => {
-      if (!this.vad || this.store.getState().localMuted) return;
-      const state = this.store.getState();
-      if (state.pttEnabled && !state.pttActive) return;
-      const speaking = this.vad.analyze();
-      if (speaking !== state.localSpeaking) {
-        this.store.setState({ localSpeaking: speaking });
-        this.signaling.setSpeaking(speaking);
-      }
-    }, 100);
-
-    if (this.sendTransport) {
-      await this.produceAudio();
-    }
-  }
-
-  private async produceAudio(): Promise<void> {
-    if (this.producer) return;
-    if (!this.sendTransport || !this.localStream) {
-      return;
-    }
-    const track =
-      this.audioGraph?.outputStream.getAudioTracks()[0] ??
-      this.localStream.getAudioTracks()[0];
-    if (!track) {
-      return;
-    }
-    try {
-      this.producer = await this.sendTransport.produce({ track });
-      this.syncOutgoingAudioState();
-    } catch (err) {
-      console.error('[AUDIO] Failed to produce:', err);
-    }
-  }
-
-  private consumeRemoteAudio(consumerId: string, producerId: string, peerId: string, kind: string, rtpParameters: unknown): void {
-    if (!this.recvTransport) return;
-    this.recvTransport.consume({
-      id: consumerId,
-      producerId,
-      kind: kind as 'audio',
-      rtpParameters: rtpParameters as RtpParameters,
-    }).then((consumer) => {
-      this.consumers.set(consumerId, consumer);
-      consumer.resume();
-      this.signaling.resumeConsumer(consumerId);
-      if (consumer.track) {
-        this.playRemoteAudio(peerId, consumer.track);
-      }
-    }).catch((err) => console.error('[AUDIO] Failed to consume:', err));
-  }
-
-  private playRemoteAudio(peerId: string, track: MediaStreamTrack): void {
-
-    let el = this.remoteAudioElements.get(peerId);
-    if (!el) {
-      el = document.createElement('audio');
-      el.autoplay = true;
-      el.setAttribute('playsinline', 'true');
-      el.preload = 'auto';
-      el.muted = true;
-      el.volume = 1;
-      el.style.position = 'absolute';
-      el.style.opacity = '0';
-      document.body.appendChild(el);
-      this.remoteAudioElements.set(peerId, el);
-    }
-
-    // Start muted so browser autoplay policy doesn't block the first remote track.
-    // Once playback is live, unmute unless the user explicitly deafened.
-    const shouldBeMuted = this.store.getState().deafened;
-    const peerVol = this.peerVolumes.get(peerId) ?? 1;
-    const masterVol = this.store.getState().outputVolume;
-    el.volume = masterVol * peerVol;
-    const stream = new MediaStream([track]);
-    el.srcObject = stream;
-    el.muted = true;
-    el.play().then(() => {
-      el!.muted = shouldBeMuted;
-    }).catch((err) => {
-      console.error('[AUDIO] Failed to play remote audio:', err.name, err.message);
-    });
-  }
-
-  private cleanupCall(): void {
-    if (this.vadInterval) {
-      clearInterval(this.vadInterval);
-      this.vadInterval = null;
-    }
-    if (this.audioGraph) {
-      closeAudioGraph(this.audioGraph);
-      this.audioGraph = null;
-    }
-    if (this.localStream) {
-      stopCapture(this.localStream);
-      this.localStream = null;
-    }
-    if (this.producer) {
-      this.producer.close();
-      this.producer = null;
-    }
-    this.consumers.forEach((c) => c.close());
-    this.consumers.clear();
-    if (this.sendTransport) {
-      this.sendTransport.close();
-      this.sendTransport = null;
-    }
-    if (this.recvTransport) {
-      this.recvTransport.close();
-      this.recvTransport = null;
-    }
-    this.device = null;
-    this.remoteAudioElements.forEach((el) => el.remove());
-    this.remoteAudioElements.clear();
-    this.pendingConsumers = [];
-    this.clearPendingCallbacks();
-    this.localAudioSetup = false;
-    this.store.setState({ peers: [], selfPeerId: null });
-  }
-
-  private clearPendingCallbacks(): void {
-    for (const key of Object.keys(this.pendingTransportConnect) as Array<'send' | 'recv'>) {
-      const pending = this.pendingTransportConnect[key];
-      if (pending) {
-        clearTimeout(pending.timeoutId);
-        pending.errback(new Error('Connection closed'));
-        delete this.pendingTransportConnect[key];
-      }
-    }
-    this.pendingProduceCallbacks = [];
-  }
-
-  private async handleServerMessage(msg: ServerMessage): Promise<void> {
-    switch (msg.type) {
-      case 'joined': {
-        const prevSelfId = this.store.getState().selfPeerId;
-        const dedupedPeers = msg.peers.reduce<PeerInfo[]>((acc, p) => {
-          const existingIdx = acc.findIndex((ep) => ep.display_name === p.display_name);
-          if (existingIdx === -1) {
-            acc.push(p);
-          } else if (p.id === msg.self_peer_id) {
-            acc[existingIdx] = p;
-          } else if (prevSelfId && acc[existingIdx].id === prevSelfId) {
-            acc[existingIdx] = p;
-          }
-          return acc;
-        }, []);
-        this.store.setState({
-          peers: dedupedPeers,
-          selfPeerId: msg.self_peer_id,
-          localIsOwner: msg.is_owner,
-        });
-        this.setupLocalAudio();
-        break;
-      }
-      case 'peer_joined': {
-        const peers = this.store.getState().peers;
-        const existingIdx = peers.findIndex((p) => p.display_name === msg.peer.display_name);
-        if (existingIdx !== -1) {
-          const nextPeers = [...peers];
-          nextPeers[existingIdx] = msg.peer;
-          this.store.setState({
-            peers: nextPeers,
-          });
-        } else {
-          this.store.setState({
-            peers: [...peers, msg.peer],
-            messages: [...this.store.getState().messages, { type: 'system', event: 'peer_joined', peer_id: msg.peer.id, timestamp: Date.now() }],
-          });
-        }
-        break;
-      }
-      case 'peer_left': {
-        const peers = this.store.getState().peers.filter((p) => p.id !== msg.peer_id);
-        this.store.setState({
-          peers,
-          messages: [...this.store.getState().messages, { type: 'system', event: 'peer_left', peer_id: msg.peer_id, timestamp: Date.now() }],
-        });
-        this.remoteAudioElements.get(msg.peer_id)?.remove();
-        this.remoteAudioElements.delete(msg.peer_id);
-        this.peerVolumes.delete(msg.peer_id);
-        for (const [consumerId, consumer] of this.consumers) {
-          if (consumer.appData && (consumer.appData as Record<string, unknown>).producerPeerId === msg.peer_id) {
-            consumer.close();
-            this.consumers.delete(consumerId);
-          }
-        }
-        break;
-      }
-      case 'peer_mute': {
-        const peers = this.store.getState().peers.map((p) =>
-          p.id === msg.peer_id ? { ...p, muted: msg.muted } : p
-        );
-        this.store.setState({
-          peers,
-          messages: [...this.store.getState().messages, { type: 'system', event: 'peer_mute', peer_id: msg.peer_id, timestamp: Date.now() }],
-        });
-        break;
-      }
-      case 'peer_speaking': {
-        const peers = this.store.getState().peers.map((p) =>
-          p.id === msg.peer_id ? { ...p, speaking: msg.speaking } : p
-        );
-        this.store.setState({ peers });
-        break;
-      }
-      case 'ownership_changed': {
-        const state = this.store.getState();
-        const isSelf = msg.peer_id === state.selfPeerId;
-        const peers = state.peers.map((p) =>
-          p.id === msg.peer_id ? { ...p, is_owner: true } : { ...p, is_owner: false }
-        );
-        this.store.setState({
-          peers,
-          localIsOwner: isSelf,
-          messages: [...this.store.getState().messages, { type: 'system', event: 'ownership_changed', peer_id: msg.peer_id, timestamp: Date.now() }],
-        });
-        break;
-      }
-      case 'peer_force_muted': {
-        const state = this.store.getState();
-        const isSelf = msg.peer_id === state.selfPeerId;
-        const peers = state.peers.map((p) =>
-          p.id === msg.peer_id ? { ...p, force_muted: msg.muted } : p
-        );
-        if (isSelf) {
-          this.store.setState({
-            peers,
-            localForceMuted: msg.muted,
-            localMuted: msg.muted,
-            messages: [...this.store.getState().messages, { type: 'system', event: 'peer_force_muted', peer_id: msg.peer_id, timestamp: Date.now() }],
-          });
-          this.syncOutgoingAudioState();
-        } else {
-          this.store.setState({
-            peers,
-            messages: [...this.store.getState().messages, { type: 'system', event: 'peer_force_muted', peer_id: msg.peer_id, timestamp: Date.now() }],
-          });
-        }
-        break;
-      }
-      case 'kicked': {
-        this.store.setState({
-          messages: [...this.store.getState().messages, { type: 'system', event: 'kicked', peer_id: this.store.getState().selfPeerId ?? '', timestamp: Date.now() }],
-        });
-        this.leave();
-        this.store.setState({ joinError: 'You were kicked from the room.' });
-        break;
-      }
-      case 'router_capabilities': {
-        this.device = new Device();
-        await this.device.load({ routerRtpCapabilities: msg.rtpCapabilities as RtpCapabilities });
-        this.signaling.sendRtpCapabilities(this.device.rtpCapabilities);
-        break;
-      }
-      case 'transport_params': {
-        if (!this.device) {
-          return;
-        }
-        const params = {
-          id: msg.id,
-          iceParameters: msg.iceParameters as IceParameters,
-          iceCandidates: msg.iceCandidates as IceCandidate[],
-          dtlsParameters: msg.dtlsParameters as DtlsParameters,
-          iceServers: msg.iceServers as RTCIceServer[] | undefined,
-        };
-        if (msg.direction === 'send') {
-          this.sendTransport = this.device.createSendTransport(params);
-          this.sendTransport.on('connect', ({ dtlsParameters }: { dtlsParameters: DtlsParameters }, callback: () => void, errback: (error: Error) => void) => {
-            const timeoutId = setTimeout(() => {
-              const p = this.pendingTransportConnect.send;
-              if (p) {
-                p.errback(new Error('Transport connection timeout'));
-                delete this.pendingTransportConnect.send;
-              }
-            }, this.TRANSPORT_TIMEOUT_MS);
-            this.pendingTransportConnect.send = { callback, errback, timeoutId };
-            this.signaling.connectTransport('send', dtlsParameters);
-          });
-          this.sendTransport.on('produce', ({ kind, rtpParameters }: { kind: MediaKind; rtpParameters: RtpParameters }, callback: (data: { id: string }) => void) => {
-            if (kind === 'audio') {
-              this.signaling.produce(kind, rtpParameters);
-            }
-            this.pendingProduceCallbacks.push(callback);
-          });
-        } else {
-          this.recvTransport = this.device.createRecvTransport(params);
-          this.recvTransport.on('connect', ({ dtlsParameters }: { dtlsParameters: DtlsParameters }, callback: () => void, errback: (error: Error) => void) => {
-            const timeoutId = setTimeout(() => {
-              const p = this.pendingTransportConnect.recv;
-              if (p) {
-                p.errback(new Error('Transport connection timeout'));
-                delete this.pendingTransportConnect.recv;
-              }
-            }, this.TRANSPORT_TIMEOUT_MS);
-            this.pendingTransportConnect.recv = { callback, errback, timeoutId };
-            this.signaling.connectTransport('recv', dtlsParameters);
-          });
-          if (this.pendingConsumers.length > 0) {
-            const pending = [...this.pendingConsumers];
-            this.pendingConsumers = [];
-            for (const pc of pending) {
-              this.consumeRemoteAudio(pc.consumerId, pc.producerId, pc.peerId, pc.kind, pc.rtpParameters);
-            }
-          }
-        }
-        if (this.sendTransport && this.localStream) {
-          await this.produceAudio();
-        }
-        break;
-      }
-      case 'producer_created': {
-        const callback = this.pendingProduceCallbacks.shift();
-        if (callback) {
-          callback({ id: msg.producerId });
-        }
-        break;
-      }
-      case 'transport_connected': {
-        const pending = this.pendingTransportConnect[msg.direction];
-        if (pending) {
-          clearTimeout(pending.timeoutId);
-          pending.callback();
-          delete this.pendingTransportConnect[msg.direction];
-        }
-        break;
-      }
-      case 'transport_failed': {
-        const pending = this.pendingTransportConnect[msg.direction];
-        if (pending) {
-          clearTimeout(pending.timeoutId);
-          delete this.pendingTransportConnect[msg.direction];
-        }
-        const retries = (this.transportRetryCount[msg.direction] || 0) + 1;
-        if (retries <= this.TRANSPORT_MAX_RETRIES) {
-          console.warn(`Transport ${msg.direction} failed, retrying (${retries}/${this.TRANSPORT_MAX_RETRIES})...`);
-          this.transportRetryCount[msg.direction] = retries;
-          // Retry after backoff
-          setTimeout(() => {
-            const transport = msg.direction === 'send' ? this.sendTransport : this.recvTransport;
-            if (transport) {
-              // Trigger reconnect
-              this.signaling.connectTransport(msg.direction, (transport as any)._data?.dtlsParameters);
-            }
-          }, Math.min(1000 * Math.pow(2, retries - 1), 8000));
-        } else {
-          console.error('Transport setup failed after max retries:', msg.direction, msg.message);
-          this.store.setState({ toast: `Connection failed — please try rejoining the room.` });
-          if (pending) pending.errback(new Error(msg.message));
-        }
-        break;
-      }
-      case 'consumer_created': {
-        if (!this.recvTransport) {
-          this.pendingConsumers.push({
-            consumerId: msg.consumerId,
-            producerId: msg.producerId,
-            peerId: msg.peerId,
-            kind: msg.kind,
-            rtpParameters: msg.rtpParameters,
-          });
-          return;
-        }
-        this.consumeRemoteAudio(msg.consumerId, msg.producerId, msg.peerId, msg.kind, msg.rtpParameters);
-        break;
-      }
-      case 'producer_closed': {
-        const consumer = Array.from(this.consumers.values()).find(
-          (c) => c.producerId === msg.producerId
-        );
-        if (consumer) {
-          consumer.close();
-          this.consumers.delete(consumer.id);
-        }
-        this.remoteAudioElements.get(msg.peerId)?.remove();
-        this.remoteAudioElements.delete(msg.peerId);
-        this.peerVolumes.delete(msg.peerId);
-        break;
-      }
-      case 'chat': {
-        this.store.setState({ messages: [...this.store.getState().messages, msg] });
-        break;
-      }
-      case 'error': {
-        console.error('Server error:', msg.message);
-        this.store.setState({ toast: msg.message });
-        setTimeout(() => {
-          if (this.store.getState().toast === msg.message) {
-            this.store.setState({ toast: null });
-          }
-        }, 5000);
-        break;
-      }
-    }
+  private stopKeepAwakeAudio(): void {
+    this.keepAwakeAudio?.pause();
+    this.keepAwakeAudio?.removeAttribute('src');
+    this.keepAwakeAudio = null;
   }
 }
