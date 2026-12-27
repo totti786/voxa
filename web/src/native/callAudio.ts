@@ -43,10 +43,20 @@ function silence(): Blob {
   return new Blob([header, samples], { type: 'audio/wav' });
 }
 
-/** The quiet player that keeps the page counted as playing for the whole call. */
+/**
+ * Chrome on Android, and the browsers built on it, keep a page running for as long
+ * as it has the microphone. The quiet player adds nothing there but a music player
+ * on the lock screen.
+ */
+function microphoneKeepsPageAwake(): boolean {
+  return /Android.*Chrome\//.test(globalThis.navigator?.userAgent ?? '');
+}
+
+/** The quiet player that keeps the page counted as playing, where a call needs one. */
 export class CallPresence {
   private player: HTMLAudioElement | null = null;
   private url: string | null = null;
+  private withoutMicrophone = false;
 
   /** Call this from a tap: browsers only start players then. */
   start(): void {
@@ -57,19 +67,42 @@ export class CallPresence {
     player.loop = true;
     player.setAttribute('playsinline', 'true');
     this.player = player;
-    this.wake();
+    // Loading it during the tap lets it start later, if the microphone is refused.
+    if (this.needed) this.wake();
+    else player.load();
+  }
+
+  /** The microphone has opened, or there is none to be had. */
+  setMicrophone(open: boolean): void {
+    this.withoutMicrophone = !open;
+    if (this.needed) this.wake();
+    else this.rest();
   }
 
   wake(): void {
-    if (this.player?.paused) void this.player.play()?.catch(() => {});
+    if (!this.player?.paused || !this.needed) return;
+    if (this.url && !this.player.hasAttribute('src')) this.player.src = this.url;
+    void this.player.play()?.catch(() => {});
   }
 
   stop(): void {
-    this.player?.pause();
-    this.player?.removeAttribute('src');
+    this.rest();
     if (this.url) URL.revokeObjectURL(this.url);
     this.player = null;
     this.url = null;
+    this.withoutMicrophone = false;
+  }
+
+  private get needed(): boolean {
+    return this.withoutMicrophone || !microphoneKeepsPageAwake();
+  }
+
+  /** Pausing alone would leave a paused player on the lock screen. */
+  private rest(): void {
+    if (!this.player?.hasAttribute('src')) return;
+    this.player.pause();
+    this.player.removeAttribute('src');
+    this.player.load();
   }
 }
 

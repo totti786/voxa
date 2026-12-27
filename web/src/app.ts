@@ -532,6 +532,7 @@ export class VoiceApp {
   /** Open the microphone: for a check in the lobby, or for the call itself. */
   async startMicrophone(): Promise<void> {
     if (this.microphone.active && this.state.mic === 'live') {
+      this.presence.setMicrophone(true);
       await this.media.setTrack(this.microphone.track);
       return;
     }
@@ -540,6 +541,7 @@ export class VoiceApp {
       // Left, stopped the check or started again in the meantime: not ours to finish.
       if (!(await this.microphone.start(this.state.prefs))) return;
       this.store.setState({ mic: 'live' });
+      this.presence.setMicrophone(true);
       // Android only lets a call run in the background once the microphone is allowed.
       this.syncKeepAlive();
       await this.media.setTrack(this.microphone.track);
@@ -547,6 +549,7 @@ export class VoiceApp {
     } catch (err) {
       console.warn('[AUDIO] Microphone unavailable:', err);
       this.store.setState({ mic: microphoneProblem(err) });
+      this.presence.setMicrophone(false);
       // Without a microphone you can still listen, and others should see you're silent.
       if (this.state.localMuted) return;
       this.setMuteState(true);
@@ -567,6 +570,7 @@ export class VoiceApp {
 
   private async recoverMicrophone(): Promise<void> {
     this.store.setState({ mic: 'lost', localSpeaking: false });
+    this.presence.setMicrophone(false);
     if (!this.state.inVoice) return;
     this.shareMute();
     // On a phone the system takes the microphone while Voxa is in the background;

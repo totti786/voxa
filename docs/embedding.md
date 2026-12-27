@@ -89,7 +89,8 @@ base64url of HMAC-SHA256 with the secret as key and the user as text.
 
 `Voxa.connect(options)` returns right away. Options: `user`, `name`, and either
 `secret` or `room` and `ticket`. Optional: `title`, what the lock screen calls
-the call (your page's title otherwise), and `hostChat`, see Chat.
+the call (your page's title otherwise), and `hostChat`, see Chat. Chrome on
+Android shows the call there only to people listening without a microphone.
 
 | Call | What it does |
 |---|---|
