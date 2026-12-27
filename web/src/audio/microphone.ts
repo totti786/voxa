@@ -23,25 +23,61 @@ export function microphoneProblem(err: unknown): MicrophoneProblem {
   return 'failed';
 }
 
+/** Whether the microphone can be opened without asking anyone. */
+export async function microphoneAllowed(): Promise<boolean> {
+  try {
+    return (await navigator.permissions.query({ name: 'microphone' as PermissionName })).state === 'granted';
+  } catch {
+    return false;
+  }
+}
+
 const SILENCE_DB = -100;
+/** Browsers report short gaps too; only a longer one means the system took the microphone. */
+const INTERRUPTED_AFTER_MS = 1200;
+const PROCESSING_WAIT_MS = 800;
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** One microphone: capture, processing, loudness and speech detection. */
 export class Microphone {
   /** Called when the system takes the microphone away (unplugged, or a phone in the background). */
   onLost: (() => void) | null = null;
+  /** The track to send is another one now, see `track`. */
+  onTrackChange: (() => void) | null = null;
+  /** The system is holding the microphone back (a phone call, a locked iPhone), or gave it back. */
+  onInterrupted: ((interrupted: boolean) => void) | null = null;
 
   private stream: MediaStream | null = null;
   private graph: AudioGraph | null = null;
   private vad: VADAnalyzer | null = null;
   private starts = 0;
+  /** The microphone without processing, for when the phone has stopped web audio. */
+  private plain: MediaStreamTrack | null = null;
+  private interruptedTimer: ReturnType<typeof setTimeout> | undefined;
+  private interrupted = false;
 
   get active(): boolean {
     return this.stream?.getAudioTracks()[0]?.readyState === 'live';
   }
 
-  /** The track to send. Falls back to the raw microphone if processing is unavailable. */
+  /**
+   * The track to send: with your volume and noise gate applied, or straight from
+   * the microphone while processing is unavailable. Phones stop web audio when
+   * the screen locks, and a call has to go on without it.
+   */
   get track(): MediaStreamTrack | null {
-    return this.graph?.outputStream.getAudioTracks()[0] ?? this.stream?.getAudioTracks()[0] ?? null;
+    const input = this.stream?.getAudioTracks()[0] ?? null;
+    if (!this.graph) return input;
+    if (this.graph.context.state === 'running') return this.graph.outputStream.getAudioTracks()[0] ?? input;
+    // A copy, so muting it doesn't also silence the processing and the voice meter.
+    this.plain ??= input?.clone() ?? null;
+    return this.plain;
+  }
+
+  /** The system is holding the microphone back right now. */
+  get heldBack(): boolean {
+    return this.interrupted || this.stream?.getAudioTracks()[0]?.muted === true;
   }
 
   /**
@@ -70,11 +106,22 @@ export class Microphone {
     this.release();
     this.stream = stream;
     const input = stream.getAudioTracks()[0];
-    if (input) input.onended = () => { if (this.stream === stream) this.onLost?.(); };
+    if (input) {
+      input.onended = () => { if (this.stream === stream) this.onLost?.(); };
+      input.onmute = () => {
+        clearTimeout(this.interruptedTimer);
+        this.interruptedTimer = setTimeout(() => this.setInterrupted(true), INTERRUPTED_AFTER_MS);
+      };
+      input.onunmute = () => {
+        clearTimeout(this.interruptedTimer);
+        this.setInterrupted(false);
+      };
+    }
 
     const graph = createAudioGraph(stream);
     try {
-      if (graph.context.state !== 'running') await graph.context.resume();
+      // Without a tap a browser may leave this waiting. Start plain and switch over later.
+      if (graph.context.state !== 'running') await Promise.race([graph.context.resume(), pause(PROCESSING_WAIT_MS)]);
     } catch (err) {
       console.warn('[AUDIO] Processing unavailable, sending the raw microphone:', err);
       closeAudioGraph(graph);
@@ -85,6 +132,12 @@ export class Microphone {
       return false;
     }
     this.graph = graph;
+    graph.context.onstatechange = () => {
+      if (this.graph !== graph) return;
+      this.onTrackChange?.();
+      if (graph.context.state === 'running') this.dropPlain();
+      else void graph.context.resume().catch(() => {});
+    };
     this.vad = new VADAnalyzer(graph.analyzer, { smoothingFrames: 2, releaseFrames: 9 });
     this.tune(settings);
     return true;
@@ -101,7 +154,19 @@ export class Microphone {
   }
 
   async resume(): Promise<void> {
-    if (this.graph?.context.state === 'suspended') await this.graph.context.resume();
+    const context = this.graph?.context;
+    if (context && context.state !== 'running' && context.state !== 'closed') await context.resume();
+  }
+
+  private setInterrupted(interrupted: boolean): void {
+    if (interrupted === this.interrupted) return;
+    this.interrupted = interrupted;
+    this.onInterrupted?.(interrupted);
+  }
+
+  private dropPlain(): void {
+    this.plain?.stop();
+    this.plain = null;
   }
 
   loudnessDb(): number {
@@ -112,9 +177,14 @@ export class Microphone {
     return openness(this.loudnessDb());
   }
 
-  /** Whether someone is talking right now. Expects to be asked about every 50 ms. */
-  detectSpeech(): boolean {
-    return this.vad?.analyze() ?? false;
+  /** Whether someone is talking right now, given the time since the last question in units of 50 ms. */
+  detectSpeech(frames = 1): boolean {
+    return this.vad?.analyze(frames) ?? false;
+  }
+
+  /** False while the phone has stopped web audio, when the meter can't be trusted. */
+  get processing(): boolean {
+    return this.graph?.context.state === 'running';
   }
 
   stop(): void {
@@ -123,6 +193,10 @@ export class Microphone {
   }
 
   private release(): void {
+    clearTimeout(this.interruptedTimer);
+    this.interrupted = false;
+    this.dropPlain();
+    if (this.graph) this.graph.context.onstatechange = null;
     if (this.graph) closeAudioGraph(this.graph);
     if (this.stream) stopCapture(this.stream);
     this.graph = null;

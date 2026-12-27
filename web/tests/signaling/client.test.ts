@@ -73,6 +73,7 @@ describe('SignalingClient', () => {
     vi.advanceTimersByTime(15000);
     expect(wsInstance.send).toHaveBeenCalledWith(JSON.stringify({ type: 'ping' }));
 
+    wsInstance.onmessage({ data: JSON.stringify({ type: 'pong' }) });
     vi.advanceTimersByTime(15000);
     expect(wsInstance.send).toHaveBeenCalledTimes(2);
   });
@@ -89,13 +90,72 @@ describe('SignalingClient', () => {
     expect(wsInstance.close).not.toHaveBeenCalled();
   });
 
-  it('closes socket when no message received for 30 seconds', () => {
+  it('closes socket when no message received for 30 seconds and a last question goes unanswered', () => {
     client.connect();
     const wsInstance = (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock.results[0].value;
     wsInstance.onopen();
 
     vi.advanceTimersByTime(30000);
+    expect(wsInstance.close).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(2500);
     expect(wsInstance.close).toHaveBeenCalled();
+  });
+
+  it('dials again without waiting for the old socket to finish closing', () => {
+    const onDisconnect = vi.fn();
+    client.onDisconnect(onDisconnect);
+    client.connect();
+    const sockets = (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock;
+    sockets.results[0].value.onopen();
+    client.probe();
+    vi.advanceTimersByTime(2500);
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(250);
+    expect(sockets.calls).toHaveLength(2);
+    // The goodbye of the old one arrives late, and changes nothing.
+    sockets.results[0].value.onclose();
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a connection alone that answers when asked', () => {
+    client.connect();
+    const wsInstance = (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock.results[0].value;
+    wsInstance.onopen();
+    client.probe();
+    wsInstance.onmessage({ data: JSON.stringify({ type: 'pong' }) });
+    vi.advanceTimersByTime(5000);
+    expect(wsInstance.close).not.toHaveBeenCalled();
+  });
+
+  it('dials again at once on another network, and asks after the connection when repairing audio', () => {
+    client.connect();
+    const sockets = (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock;
+    sockets.results[0].value.onopen();
+    client.redial();
+    expect(sockets.results[0].value.close).toHaveBeenCalled();
+    expect(sockets.calls).toHaveLength(2);
+    sockets.results[1].value.onopen();
+    client.restartIce('recv');
+    vi.advanceTimersByTime(2500 + 250);
+    expect(sockets.calls).toHaveLength(3);
+    client.disconnect();
+    client.redial();
+    expect(sockets.calls).toHaveLength(3);
+  });
+
+  it('dials at once when the network is back, and gives up on a dial that hangs', () => {
+    client.connect();
+    const sockets = (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock;
+    for (const wait of [250, 500, 1000]) {
+      sockets.results.at(-1)!.value.onclose();
+      vi.advanceTimersByTime(wait);
+    }
+    expect(sockets.calls).toHaveLength(4);
+    sockets.results[3].value.onclose();
+    client.probe();
+    expect(sockets.calls).toHaveLength(5);
+    vi.advanceTimersByTime(8000 + 250);
+    expect(sockets.calls).toHaveLength(6);
   });
 
   it('triggers reconnect after pong timeout', () => {
@@ -103,10 +163,9 @@ describe('SignalingClient', () => {
     const wsInstance = (global.WebSocket as unknown as ReturnType<typeof vi.fn>).mock.results[0].value;
     wsInstance.onopen();
 
-    vi.advanceTimersByTime(30000);
+    vi.advanceTimersByTime(32500);
     expect(wsInstance.close).toHaveBeenCalled();
 
-    wsInstance.onclose();
     vi.advanceTimersByTime(1000);
     expect(global.WebSocket).toHaveBeenCalledTimes(2);
   });

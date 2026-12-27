@@ -16,6 +16,7 @@ const PATHS = {
   minus: '<path d="M5 12h14"/>',
   trash: '<path d="M4 7h16M9.5 7V4h5v3M6.5 7l1 13h9l1-13"/>',
   send: '<path d="M12 20V5M5.5 11.5 12 5l6.5 6.5"/>',
+  up: '<path d="M6 14.5 12 8.5l6 6"/>',
   check: '<path d="M5 12.5 10 17.5 19.5 7"/>',
 } as const;
 

@@ -2,6 +2,7 @@ import type { VoiceApp, AppState } from '../app.js';
 import type { ChatEntry, MessageEntry } from '../types.js';
 import { h } from './dom.js';
 import { iconSvg } from './icons.js';
+import { pullToClose } from './sheet.js';
 import { personColor } from './palette.js';
 
 const GROUP_WITHIN_MS = 3 * 60_000;
@@ -78,7 +79,8 @@ export function createChat(app: VoiceApp, onToggle: (open: boolean) => void): Ch
   const send = h('button', { class: 'chat-send', type: 'submit', 'aria-label': 'Send', disabled: true, innerHTML: iconSvg('send') });
   const form = h('form', { class: 'chat-form' }, input, send);
   const close = h('button', { class: 'icon-button', type: 'button', 'aria-label': 'Close chat', innerHTML: iconSvg('close') });
-  const el = h('aside', { class: 'chat', 'aria-label': 'Chat', hidden: true }, h('header', {}, h('h2', {}, 'Chat'), close), empty, list, form);
+  const head = h('header', {}, h('h2', {}, 'Chat'), close);
+  const el = h('aside', { class: 'chat', 'aria-label': 'Chat', hidden: true }, head, empty, list, form);
 
   const grow = () => {
     input.style.height = 'auto';
@@ -106,6 +108,7 @@ export function createChat(app: VoiceApp, onToggle: (open: boolean) => void): Ch
     if (e.key === 'Escape') setOpen(false);
   };
   close.onclick = () => setOpen(false);
+  pullToClose(el, head, () => setOpen(false));
 
   let shown: MessageEntry[] = [];
   let open = false;

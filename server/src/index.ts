@@ -16,7 +16,7 @@ async function main() {
 
   const server = http.createServer(createRequestHandler(config.allowedOrigins));
 
-  const wss = createSignalingServer({ server, allowedOrigins: config.allowedOrigins });
+  const wss = createSignalingServer({ server, allowedOrigins: config.allowedOrigins, appOrigins: config.appOrigins });
 
   server.listen(config.port, () => {
     console.log(`Server listening on port ${config.port}`);

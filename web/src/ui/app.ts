@@ -2,6 +2,7 @@ import type { VoiceApp, AppState } from '../app.js';
 import { createLobby } from './lobby.js';
 import { createRoom } from './room.js';
 import { h, motionAllowed, setText } from './dom.js';
+import { watchKeyboard } from './sheet.js';
 
 export interface Screen {
   el: HTMLElement;
@@ -62,10 +63,12 @@ export function renderApp(container: HTMLElement, app: VoiceApp): () => void {
   lightMode?.addEventListener?.('change', onScheme);
   const onFonts = () => screen?.refit();
   document.fonts?.addEventListener?.('loadingdone', onFonts);
+  const stopKeyboard = watchKeyboard();
   update(app.store.getState());
 
   return () => {
     unsubscribe();
+    stopKeyboard();
     document.fonts?.removeEventListener?.('loadingdone', onFonts);
     lightMode?.removeEventListener?.('change', onScheme);
     screen?.destroy();

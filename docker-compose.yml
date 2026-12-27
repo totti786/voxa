@@ -24,4 +24,6 @@ services:
       - LOG_LEVEL=info
       # Set this to the public HTTPS origin in production to reject cross-site WebSocket connections.
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      # Other sites that may use Voxa for their own voice rooms, see docs/embedding.md.
+      - APP_ORIGINS=${APP_ORIGINS:-}
     restart: unless-stopped

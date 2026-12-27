@@ -49,8 +49,9 @@ class PreviewApp extends VoiceApp {
     this.store.setState({ phase: 'lobby', roomId: null, joinedAt: null, peers: [], messages: [], mic: 'off' });
   }
   override voiceLevel(id: string): number {
-    const { peers, localMuted } = this.store.getState();
-    if (still || (id === 'self' && localMuted) || peers.find((p) => p.id === id)?.muted) return 0;
+    const { peers, localMuted, pttActive, prefs } = this.store.getState();
+    const silent = localMuted || (prefs.pushToTalk && !pttActive);
+    if (still || (id === 'self' && silent) || peers.find((p) => p.id === id)?.muted) return 0;
     return pretendVoice(id === 'self' ? 9 : Number(id.slice(1)), performance.now() / 1000);
   }
   enterRoom(roomId: string): void {
@@ -119,11 +120,12 @@ if (container) renderApp(container, app);
 
 if (!still) {
   setInterval(() => {
-    const { phase, peers, localMuted } = app.store.getState();
+    const { phase, peers, localMuted, pttActive, prefs } = app.store.getState();
     if (phase !== 'room') return;
     const t = performance.now() / 1000;
     const speaking = peers.map((p, i) => !p.muted && pretendVoice(i, t) > 0);
-    const selfSpeaking = !localMuted && pretendVoice(9, t) > 0;
+    const onAir = !localMuted && (!prefs.pushToTalk || pttActive);
+    const selfSpeaking = onAir && pretendVoice(9, t) > 0;
     if (speaking.some((s, i) => s !== peers[i].speaking) || selfSpeaking !== app.store.getState().localSpeaking) {
       app.store.setState({ peers: peers.map((p, i) => ({ ...p, speaking: speaking[i] })), localSpeaking: selfSpeaking });
     }

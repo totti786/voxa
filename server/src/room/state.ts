@@ -18,6 +18,26 @@ export interface Peer {
   rtpCapabilities?: RtpCapabilities;
   sessionId?: string;
   color?: number;
+  /** Set for pages that can come back to their place after a dropped connection. */
+  resumable?: boolean;
+  /** Running while the connection is gone and the place is being held. */
+  holdTimer?: ReturnType<typeof setTimeout>;
+  awayTimer?: ReturnType<typeof setTimeout>;
+  away?: boolean;
+  /** Who they are to the app a private room belongs to. */
+  user?: string;
+  /** False while they are here for chat only. */
+  audio?: boolean;
+  /** Audio is being set up right now. */
+  audioStarting?: boolean;
+}
+
+export interface RecentChat {
+  peerId: string;
+  text: string;
+  timestamp: number;
+  user?: string;
+  name?: string;
 }
 
 export interface Room {
@@ -30,6 +50,20 @@ export interface Room {
   /** Client id of whoever made the room; they own it whenever they are in it. */
   creatorId?: string;
   bannedUntil: Map<string, number>;
+  /** The last few messages, in memory only, for people whose connection dropped. */
+  recentChat?: RecentChat[];
+  /** Set for a room another app opened: never listed, never written to disk. */
+  app?: AppRoom;
+}
+
+export interface AppRoom {
+  secret: string;
+  hostChat: boolean;
+  /** By the app's own names for people, so neither ends with a reload. */
+  muted: Set<string>;
+  removed: Set<string>;
+  /** Running while nobody is here. */
+  emptyTimer?: ReturnType<typeof setTimeout>;
 }
 
 export interface RoomSummary {
@@ -61,6 +95,10 @@ interface PersistedState {
 }
 
 const STATE_VERSION = 1;
+const RECENT_CHAT = 50;
+const APP_ROOM_SIZE = 16;
+/** A private room outlives its last person this long, for a host who closed the page by accident. */
+const APP_ROOM_KEPT_MS = 10 * 60_000;
 const STATE_FILE = process.env.STATE_FILE || path.join(process.cwd(), 'voxa-state.json');
 
 class RoomState {
@@ -81,7 +119,7 @@ class RoomState {
 
     const persisted: PersistedState = {
       version: STATE_VERSION,
-      rooms: Array.from(this.rooms.values()).map((room) => ({
+      rooms: Array.from(this.rooms.values()).filter((room) => !room.app).map((room) => ({
         id: room.id,
         password: room.password,
         maxUsers: room.maxUsers,
@@ -156,6 +194,37 @@ class RoomState {
     return room;
   }
 
+  /** The room this secret stands for, opened now if it isn't yet. Only its host has the secret. */
+  openAppRoom(id: string, secret: string, hostChat: boolean): Room {
+    const existing = this.rooms.get(id);
+    if (existing) return existing;
+    const room: Room = {
+      id,
+      maxUsers: APP_ROOM_SIZE,
+      peers: new Map(),
+      createdAt: new Date(),
+      ownerPeerId: null,
+      bannedUntil: new Map(),
+      app: { secret, hostChat, muted: new Set(), removed: new Set() },
+    };
+    this.rooms.set(id, room);
+    this.watchEmpty(room);
+    return room;
+  }
+
+  private watchEmpty(room: Room): void {
+    if (!room.app) return;
+    clearTimeout(room.app.emptyTimer);
+    room.app.emptyTimer = undefined;
+    if (room.peers.size > 0) return;
+    room.app.emptyTimer = setTimeout(() => this.rooms.delete(room.id), APP_ROOM_KEPT_MS);
+    room.app.emptyTimer.unref();
+  }
+
+  findPeerByUser(roomId: string, user: string): Peer | undefined {
+    return this.getPeers(roomId).find((peer) => peer.user === user);
+  }
+
   deleteRoom(id: string): boolean {
     const result = this.rooms.delete(id);
     if (result) this.markDirty();
@@ -165,7 +234,7 @@ class RoomState {
   /** Remove an empty room on behalf of the person who made it. */
   removeRoom(id: string, clientId: string): RemoveRoomResult {
     const room = this.rooms.get(id);
-    if (!room) return 'not_found';
+    if (!room || room.app) return 'not_found';
     const allowed = room.creatorId ? room.creatorId === clientId : !room.password;
     if (!allowed) return 'not_owner';
     if (room.peers.size > 0) return 'room_in_use';
@@ -185,6 +254,7 @@ class RoomState {
       peer.consumers = new Map();
     }
     room.peers.set(peer.id, peer);
+    this.watchEmpty(room);
     return true;
   }
 
@@ -192,6 +262,8 @@ class RoomState {
     const room = this.rooms.get(roomId);
     if (!room) return false;
     const removed = room.peers.delete(peerId);
+    if (room.peers.size === 0 && !room.app) room.recentChat = undefined;
+    this.watchEmpty(room);
     if (removed) this.markDirty();
     return removed;
   }
@@ -222,7 +294,15 @@ class RoomState {
       is_owner: room ? room.ownerPeerId === peer.id : false,
       force_muted: peer.forceMuted || false,
       color: peer.color,
+      ...(peer.away ? { away: true } : {}),
+      ...(peer.user !== undefined ? { user: peer.user } : {}),
+      ...(peer.audio === false ? { audio: false } : {}),
     };
+  }
+
+  rememberChat(roomId: string, chat: RecentChat): void {
+    const room = this.rooms.get(roomId);
+    if (room) room.recentChat = [...(room.recentChat ?? []), chat].slice(-RECENT_CHAT);
   }
 
   getRoomCount(): number {
@@ -230,7 +310,7 @@ class RoomState {
   }
 
   getRooms(): RoomSummary[] {
-    return Array.from(this.rooms.values()).map((room) => ({
+    return Array.from(this.rooms.values()).filter((room) => !room.app).map((room) => ({
       id: room.id,
       peerCount: room.peers.size,
       hasPassword: !!room.password,

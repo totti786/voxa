@@ -1,50 +1,38 @@
 package com.voxa.app
 
-import android.content.Intent
-import android.os.Build
 import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.util.Log
+import androidx.core.content.ContextCompat
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
-import com.getcapacitor.annotation.Permission
 
-@CapacitorPlugin(
-    name = "VoiceCallKeepAlive",
-    permissions = [
-        Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications"),
-        Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")
-    ]
-)
+@CapacitorPlugin(name = "VoiceCallKeepAlive")
 class VoiceCallKeepAlivePlugin : Plugin() {
 
+    /** Called once the microphone is live, and again when the options change. */
     @PluginMethod
     fun start(call: PluginCall) {
+        val keepScreenOn = call.getBoolean("keepScreenOn", false) == true
         activity.runOnUiThread {
-            (activity as? MainActivity)?.setKeepAlive(true)
+            (activity as? MainActivity)?.setCall(active = true, keepScreenOn = keepScreenOn)
         }
 
-        // Need both RECORD_AUDIO and POST_NOTIFICATIONS (Android 13+) before starting FGS
-        if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            call.resolve()
-            return
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                call.resolve()
-                return
+        // Android refuses a microphone service without the microphone. Notifications
+        // are only for show: without that permission the service still runs.
+        val hasMicrophone = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasMicrophone) {
+            try {
+                val intent = Intent(context, VoiceCallService::class.java)
+                    .putExtra(VoiceCallService.EXTRA_ROOM, call.getString("room"))
+                ContextCompat.startForegroundService(context, intent)
+            } catch (e: Exception) {
+                Log.e("VoiceCallKeepAlive", "Failed to start service", e)
             }
-        }
-
-        try {
-            val intent = Intent(context, VoiceCallService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-        } catch (e: Exception) {
-            android.util.Log.e("VoiceCallKeepAlive", "Failed to start service", e)
         }
         call.resolve()
     }
@@ -52,14 +40,9 @@ class VoiceCallKeepAlivePlugin : Plugin() {
     @PluginMethod
     fun stop(call: PluginCall) {
         activity.runOnUiThread {
-            (activity as? MainActivity)?.setKeepAlive(false)
+            (activity as? MainActivity)?.setCall(active = false, keepScreenOn = false)
         }
-        try {
-            val intent = Intent(context, VoiceCallService::class.java)
-            context.stopService(intent)
-        } catch (e: Exception) {
-            android.util.Log.e("VoiceCallKeepAlive", "Failed to stop service", e)
-        }
+        context.stopService(Intent(context, VoiceCallService::class.java))
         call.resolve()
     }
 }

@@ -46,8 +46,15 @@ call, voices included. Options go in the address:
 - Whoever makes a room runs it: they can mute people for everyone, remove them,
   and remove the room once it is empty. Someone removed can come back after 5
   minutes.
-- Shortcuts in a room: `M` mute, `D` sound, `P` hold to talk, `C` chat.
+- Shortcuts in a room: `M` mute, `D` sound, `P` or space hold to talk, `C` chat.
+- Hold to talk (Settings): hold the button, slide up to stay on, tap to stop. While muted, holding the button lets you say one thing.
+- Calls go on in the background, with the screen off and across network changes. The server holds a dropped person's place for 60 seconds, so others don't see them leave.
 - Settings, colour and the volume of each person are remembered on the device.
+
+## In other apps
+
+Other sites can use a Voxa server for their own voice rooms, with one script and
+their own interface: see [docs/embedding.md](docs/embedding.md).
 
 ## Brand & icons
 
@@ -70,6 +77,7 @@ Set environment variables in `docker-compose.yml` or create a `.env` file:
 | `RTC_ANNOUNCED_IP` | unset | Public IP or hostname announced to remote WebRTC peers |
 | `LOG_LEVEL` | info | Server log level |
 | `ALLOWED_ORIGINS` | unset | Comma-separated browser origins allowed to open WebSocket connections; set this in production, for example `https://voice.example.com` |
+| `APP_ORIGINS` | unset | Comma-separated addresses of other sites that may open private rooms of their own, see [docs/embedding.md](docs/embedding.md). Without it none can |
 | `TURN_ENABLED` | false | Enable TURN ICE server injection |
 | `TURN_SERVER` | unset | TURN server URL or host:port |
 | `TURN_USERNAME` | unset | TURN long-term credential username |

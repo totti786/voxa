@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { MediaLink } from '../../src/call/media.js';
 import type { SignalingClient } from '../../src/signaling/client.js';
 
@@ -25,10 +25,11 @@ const tick = () => new Promise((resolve) => setTimeout(resolve));
 describe('MediaLink', () => {
   let media: MediaLink;
   let producer: ReturnType<typeof fakeProducer>;
-  let sendTransport: { on: ReturnType<typeof vi.fn>; produce: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> };
-  let recvTransport: { on: ReturnType<typeof vi.fn>; consume: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> };
-  const consumers: Array<{ producerId: string; track: object; close: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn>; resume: ReturnType<typeof vi.fn> }> = [];
-  const signaling = { sendRtpCapabilities: vi.fn(), resumeConsumer: vi.fn(), connectTransport: vi.fn(), produce: vi.fn() };
+  type FakeTransport = Record<'on' | 'close' | 'restartIce', ReturnType<typeof vi.fn>> & { connectionState: string };
+  let sendTransport: FakeTransport & { produce: ReturnType<typeof vi.fn> };
+  let recvTransport: FakeTransport & { consume: ReturnType<typeof vi.fn> };
+  const consumers: Array<{ id: string; producerId: string; track: object; close: ReturnType<typeof vi.fn>; pause: ReturnType<typeof vi.fn>; resume: ReturnType<typeof vi.fn> }> = [];
+  const signaling = { sendRtpCapabilities: vi.fn(), resumeConsumer: vi.fn(), connectTransport: vi.fn(), produce: vi.fn(), restartIce: vi.fn(), probe: vi.fn() };
   const onFailed = vi.fn();
 
   const params = (direction: 'send' | 'recv') =>
@@ -49,12 +50,14 @@ describe('MediaLink', () => {
     vi.stubGlobal('MediaStream', class {});
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
     producer = fakeProducer();
-    sendTransport = { on: vi.fn(), produce: vi.fn(async () => producer), close: vi.fn() };
+    sendTransport = { connectionState: 'connected', restartIce: vi.fn(async () => {}), on: vi.fn(), produce: vi.fn(async () => producer), close: vi.fn() };
     recvTransport = {
+      connectionState: 'connected',
+      restartIce: vi.fn(async () => {}),
       on: vi.fn(),
       close: vi.fn(),
-      consume: vi.fn(async ({ producerId }: { producerId: string }) => {
-        const made = { producerId, track: {}, close: vi.fn(), pause: vi.fn(), resume: vi.fn() };
+      consume: vi.fn(async ({ id, producerId }: { id: string; producerId: string }) => {
+        const made = { id, producerId, track: {}, close: vi.fn(), pause: vi.fn(), resume: vi.fn() };
         consumers.push(made);
         return made;
       }),
@@ -147,13 +150,105 @@ describe('MediaLink', () => {
     expect(consumers[0].resume).toHaveBeenCalled();
   });
 
-  it('reports a failed connection once, and not after hanging up', async () => {
+  const goes = (transport: FakeTransport, connectionState: string) => {
+    transport.connectionState = connectionState;
+    transport.on.mock.calls.find(([event]) => event === 'connectionstatechange')![1](connectionState);
+  };
+
+  describe('when the network changes', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    const connectNow = async () => {
+      const done = connect();
+      await vi.advanceTimersByTimeAsync(1);
+      await done;
+    };
+
+    it('finds a new path for the same audio', async () => {
+      await connectNow();
+      goes(sendTransport, 'disconnected');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(signaling.probe).toHaveBeenCalled();
+      expect(signaling.restartIce).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(signaling.restartIce).toHaveBeenCalledTimes(1);
+      expect(signaling.restartIce).toHaveBeenCalledWith('send');
+      await media.handle({ type: 'ice_restarted', direction: 'send', iceParameters: { usernameFragment: 'new' } } as never);
+      expect(sendTransport.restartIce).toHaveBeenCalledWith({ iceParameters: { usernameFragment: 'new' } });
+      goes(sendTransport, 'connected');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(signaling.restartIce).toHaveBeenCalledTimes(1);
+      expect(onFailed).not.toHaveBeenCalled();
+    });
+
+    it('leaves a short hiccup alone', async () => {
+      await connectNow();
+      goes(recvTransport, 'disconnected');
+      await vi.advanceTimersByTimeAsync(600);
+      goes(recvTransport, 'connected');
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(signaling.restartIce).not.toHaveBeenCalled();
+    });
+
+    it('reports failure once, after trying a few times, and not after hanging up', async () => {
+      await connectNow();
+      goes(sendTransport, 'failed');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(signaling.restartIce).toHaveBeenCalledTimes(3);
+      expect(onFailed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(onFailed).toHaveBeenCalledTimes(1);
+      media.close();
+      goes(sendTransport, 'failed');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(onFailed).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for the server before repairing, and never gives up while it is out of reach', async () => {
+      await connectNow();
+      media.unlink();
+      goes(sendTransport, 'failed');
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(signaling.restartIce).not.toHaveBeenCalled();
+      expect(onFailed).not.toHaveBeenCalled();
+      media.relink([]);
+      expect(signaling.restartIce).toHaveBeenCalledWith('send');
+    });
+  });
+
+  it('plays exactly the voices that are there when it comes back', async () => {
     await connect();
-    const stateHandler = sendTransport.on.mock.calls.find(([event]) => event === 'connectionstatechange')![1];
-    stateHandler('failed');
-    expect(onFailed).toHaveBeenCalledTimes(1);
-    media.close();
-    stateHandler('failed');
-    expect(onFailed).toHaveBeenCalledTimes(1);
+    await media.handle(consumer('p1', 'x'));
+    await media.handle(consumer('p2', 'y'));
+    await tick();
+    signaling.resumeConsumer.mockClear();
+    media.unlink();
+    media.relink([
+      { peerId: 'p2', producerId: 'y', consumerId: 'c-y', kind: 'audio', rtpParameters: {} },
+      { peerId: 'p3', producerId: 'z', consumerId: 'c-z', kind: 'audio', rtpParameters: {} },
+    ] as never);
+    await tick();
+    expect(consumers[0].close).toHaveBeenCalled();
+    expect(consumers[1].close).not.toHaveBeenCalled();
+    expect(signaling.resumeConsumer.mock.calls.flat().sort()).toEqual(['c-y', 'c-z']);
+    expect(document.querySelectorAll('audio')).toHaveLength(2);
+  });
+
+  it('starts a voice again that the phone has paused', async () => {
+    await connect();
+    await media.handle(consumer('p1', 'x'));
+    await tick();
+    const player = document.querySelector('audio')!;
+    const play = vi.mocked(player.play);
+    const before = play.mock.calls.length;
+    vi.useFakeTimers();
+    player.dispatchEvent(new Event('pause'));
+    await vi.advanceTimersByTimeAsync(700);
+    vi.useRealTimers();
+    expect(play.mock.calls.length).toBe(before + 1);
   });
 });

@@ -1,4 +1,4 @@
-import type { ClientMessage, ServerMessage, PeerInfo } from '../types.js';
+import type { Access, ClientMessage, ServerMessage } from '../types.js';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -15,11 +15,15 @@ interface QueuedMessage {
 
 const PING_INTERVAL_MS = 15000;
 const PONG_TIMEOUT_MS = 30000;
+/** A last question before giving up on a quiet connection: a sleeping phone may just be behind. */
+const PROBE_MS = 2500;
+const DIAL_TIMEOUT_MS = 8000;
+const FIRST_RETRY_MS = 250;
 
 export class SignalingClient {
   private ws: WebSocket | null = null;
   private url: string;
-  private reconnectDelay = 1000;
+  private reconnectDelay = FIRST_RETRY_MS;
   private maxReconnectDelay = 8000;
   private shouldReconnect = true;
   private messageHandlers: MessageHandler[] = [];
@@ -33,14 +37,16 @@ export class SignalingClient {
   private firstMessage = true;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
+  private probeTimer: ReturnType<typeof setTimeout> | null = null;
+  private dialTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   readonly clientId: string;
   /** New for every page load, so the server can tell a reconnect from a second tab. */
-  private readonly sessionId = randomId();
+  sessionId = randomId();
 
-  constructor(url: string) {
+  constructor(url: string, clientId = getClientId()) {
     this.url = url;
-    this.clientId = getClientId();
+    this.clientId = clientId;
   }
 
   connect(): void {
@@ -50,13 +56,17 @@ export class SignalingClient {
     this.firstMessage = true;
     const socket = new WebSocket(this.url);
     this.ws = socket;
+    // On a dead network a connection attempt can hang for minutes.
+    this.dialTimer = setTimeout(() => this.drop(socket), DIAL_TIMEOUT_MS);
 
     socket.onopen = () => {
       if (this.ws !== socket) return;
-      this.reconnectDelay = 1000;
-      this.flushSendQueue();
+      if (this.dialTimer) clearTimeout(this.dialTimer);
+      this.reconnectDelay = FIRST_RETRY_MS;
       this.startKeepAlive(socket);
+      // Joining or coming back goes first: the rest means nothing outside a room.
       this.connectHandlers.forEach((h) => h());
+      this.flushSendQueue();
     };
 
     socket.onmessage = (event) => {
@@ -74,21 +84,51 @@ export class SignalingClient {
       this.enqueueMessage(data);
     };
 
-    socket.onclose = () => {
-      if (this.ws !== socket) return;
-      this.stopKeepAlive();
-      this.ws = null;
-      this.disconnectHandlers.forEach((h) => h());
-      if (this.shouldReconnect) {
-        this.reconnectingHandlers.forEach((h) => h());
-        this.scheduleReconnect();
-      }
-    };
+    socket.onclose = () => this.drop(socket);
 
     socket.onerror = (err) => {
       if (this.ws !== socket) return;
       console.error('WebSocket error:', err);
     };
+  }
+
+  /** Let go of a connection now, without waiting for a goodbye that may never come. */
+  private drop(socket: WebSocket): void {
+    if (this.ws !== socket) return;
+    this.stopKeepAlive();
+    this.ws = null;
+    if (socket.readyState !== WebSocket.CLOSED) socket.close();
+    this.disconnectHandlers.forEach((h) => h());
+    if (this.shouldReconnect) {
+      this.reconnectingHandlers.forEach((h) => h());
+      this.scheduleReconnect();
+    }
+  }
+
+  /** On another network the old connection is dead, whatever it says, so dial again now. */
+  redial(): void {
+    if (!this.shouldReconnect || (!this.ws && !this.reconnectTimer)) return;
+    if (this.ws) this.drop(this.ws);
+    this.clearReconnectTimer();
+    this.reconnectDelay = FIRST_RETRY_MS;
+    this.connect();
+  }
+
+  /** Find out quickly whether the connection still works, and dial again if it doesn't. */
+  probe(): void {
+    if (!this.shouldReconnect) return;
+    const socket = this.ws;
+    if (!socket) {
+      this.redial();
+      return;
+    }
+    if (socket.readyState !== WebSocket.OPEN || this.probeTimer) return;
+    socket.send(JSON.stringify({ type: 'ping' }));
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null;
+      console.warn('[WS] No answer, connecting again');
+      this.drop(socket);
+    }, PROBE_MS);
   }
 
   private enqueueMessage(data: string): void {
@@ -143,6 +183,11 @@ export class SignalingClient {
     }
   }
 
+  /** The page is closing for good, so nobody should wait for it to come back. */
+  sayGoodbye(): void {
+    if (this.ws?.readyState === WebSocket.OPEN) this.leave();
+  }
+
   disconnect(): void {
     this.shouldReconnect = false;
     this.stopKeepAlive();
@@ -167,30 +212,17 @@ export class SignalingClient {
   /** Drop the connection and dial again, for when the call itself has failed. */
   reconnect(): void {
     this.shouldReconnect = true;
-    this.ws?.close();
+    if (this.ws) this.drop(this.ws);
   }
 
+  /** Also while the page is hidden: a call goes on in a pocket. */
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return;
-    const attempt = () => {
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = null;
-        if (this.shouldReconnect) this.connect();
-      }, this.reconnectDelay);
-      this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
-    };
-
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      const onVisible = () => {
-        if (document.visibilityState === 'visible') {
-          document.removeEventListener('visibilitychange', onVisible);
-          if (this.shouldReconnect) attempt();
-        }
-      };
-      document.addEventListener('visibilitychange', onVisible);
-    } else {
-      attempt();
-    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.shouldReconnect) this.connect();
+    }, this.reconnectDelay);
+    this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
   }
 
   private clearReconnectTimer(): void {
@@ -207,23 +239,16 @@ export class SignalingClient {
       }
     }, PING_INTERVAL_MS);
 
-    this.pongTimer = setTimeout(() => {
-      if (this.ws === socket) {
-        console.warn('[WS] Pong timeout — closing socket to trigger reconnect');
-        socket.close();
-      }
-    }, PONG_TIMEOUT_MS);
+    this.resetPongTimeout(socket);
   }
 
+  /** Something arrived, so the connection works. */
   private resetPongTimeout(socket: WebSocket): void {
-    if (this.pongTimer) {
-      clearTimeout(this.pongTimer);
-    }
+    if (this.pongTimer) clearTimeout(this.pongTimer);
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.probeTimer = null;
     this.pongTimer = setTimeout(() => {
-      if (this.ws === socket) {
-        console.warn('[WS] Pong timeout — closing socket to trigger reconnect');
-        socket.close();
-      }
+      if (this.ws === socket) this.probe();
     }, PONG_TIMEOUT_MS);
   }
 
@@ -236,6 +261,10 @@ export class SignalingClient {
       clearTimeout(this.pongTimer);
       this.pongTimer = null;
     }
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    if (this.dialTimer) clearTimeout(this.dialTimer);
+    this.probeTimer = null;
+    this.dialTimer = null;
   }
 
   send(msg: ClientMessage): void {
@@ -266,8 +295,19 @@ export class SignalingClient {
     this.versionMismatchHandlers.push(handler);
   }
 
-  join(room: string, displayName: string, options: { password?: string; color?: number; muted?: boolean } = {}): void {
-    this.send({ type: 'join', room, display_name: displayName, client_id: this.clientId, session_id: this.sessionId, ...options });
+  join(room: string, displayName: string, options: { password?: string; color?: number; muted?: boolean; audio?: boolean; access?: Access } = {}): void {
+    this.send({ type: 'join', room, display_name: displayName, client_id: this.clientId, session_id: this.sessionId, resumable: true, ...options });
+  }
+
+  /** Ask for our place back, with the call that is still running in it. */
+  resume(room: string, chatAfter?: number): void {
+    this.send({ type: 'resume', room, session_id: this.sessionId, ...(chatAfter ? { chat_after: chatAfter } : {}) });
+  }
+
+  restartIce(direction: 'send' | 'recv'): void {
+    this.send({ type: 'restart_ice', direction });
+    // Whatever broke the audio may have broken this connection too.
+    this.probe();
   }
 
   leave(): void {
@@ -298,8 +338,24 @@ export class SignalingClient {
     this.send({ type: 'resume_consumer', consumerId });
   }
 
-  sendChat(text: string): void {
-    this.send({ type: 'chat', text });
+  startAudio(): void {
+    this.send({ type: 'start_audio' });
+  }
+
+  stopAudio(): void {
+    this.send({ type: 'stop_audio' });
+  }
+
+  sendChat(text: string, as?: string): void {
+    this.send({ type: 'chat', text, ...(as === undefined ? {} : { as }) });
+  }
+
+  muteUser(user: string, muted: boolean): void {
+    this.send({ type: 'mute_user', user, muted });
+  }
+
+  removeUser(user: string): void {
+    this.send({ type: 'remove_user', user });
   }
 
   sendReaction(emoji: string): void {
@@ -330,6 +386,6 @@ function getClientId(): string {
   return value;
 }
 
-function randomId(): string {
+export function randomId(): string {
   return globalThis.crypto?.randomUUID?.().replace(/-/g, '') ?? `${Date.now()}${Math.random().toString(36).slice(2)}`;
 }

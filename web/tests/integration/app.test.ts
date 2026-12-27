@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { VoiceApp } from '../../src/app.js';
 import { renderApp } from '../../src/ui/app.js';
+import { takeSavedCall } from '../../src/state/session.js';
 import type { PeerInfo } from '../../src/types.js';
 
 class FakeSocket {
@@ -63,6 +64,7 @@ function createApp(name = 'Tarek'): VoiceApp {
   });
   vi.spyOn(app.microphone, 'stop').mockImplementation(() => void (active = false));
   vi.spyOn(app.microphone, 'active', 'get').mockImplementation(() => active);
+  vi.spyOn(app.microphone, 'processing', 'get').mockImplementation(() => active);
   app.setPrefs({ name, color: 3 });
   return app;
 }
@@ -84,12 +86,13 @@ const panelOf = (name: string) =>
   [...document.querySelectorAll<HTMLElement>('.slot:not(.leaving) .panel')].find((p) => p.querySelector('.panel-name')?.textContent === name);
 
 beforeEach(() => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] });
   FakeSocket.all = [];
   micWorks = true;
   vi.stubGlobal('WebSocket', FakeSocket);
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => [] })));
   localStorage.clear();
+  sessionStorage.clear();
   window.history.replaceState(null, '', '/');
   document.body.innerHTML = '<div id="app"></div>';
 });
@@ -155,15 +158,137 @@ describe('joining', () => {
 });
 
 describe('during a call', () => {
+  /** A call whose audio is up, so it can outlive the connection to the server. */
+  async function talkingRoom(peers: PeerInfo[] = []): Promise<FakeSocket> {
+    const socket = await enterRoom(peers);
+    vi.spyOn(app.media, 'settled', 'get').mockReturnValue(true);
+    return socket;
+  }
+  const resumed = (extra: Record<string, unknown> = {}) => ({
+    type: 'resumed', peers: [], self_peer_id: 'me', is_owner: false, muted: false, force_muted: false, consumers: [], ...extra,
+  });
+
+  it('takes its place back after a short drop without anyone noticing, screen on or off', async () => {
+    createApp();
+    const first = await talkingRoom([peer('p1', 'Mira')]);
+    const close = vi.spyOn(app.media, 'close');
+    const relink = vi.spyOn(app.media, 'relink');
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    first.close();
+    await vi.advanceTimersByTimeAsync(300);
+    const second = FakeSocket.current;
+    expect(second).not.toBe(first);
+    second.open();
+    expect(second.last('resume')).toMatchObject({ room: 'test-room', session_id: first.last('join')?.session_id });
+    expect(second.last('join')).toBeUndefined();
+    await second.receive({ type: 'welcome', version: 1 }, resumed({ peers: [peer('p1', 'Mira', { muted: true })] }));
+    expect(state()).toMatchObject({ phase: 'room', reconnecting: false });
+    expect(state().peers).toMatchObject([{ id: 'p1', muted: true }]);
+    expect(state().messages).toEqual([]);
+    expect(relink).toHaveBeenCalledWith([]);
+    expect(close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(state().reconnecting).toBe(false);
+  });
+
+  it('moves to another network straight away and repairs the audio once back', async () => {
+    createApp();
+    const first = await talkingRoom();
+    const changed = vi.spyOn(app.media, 'networkChanged');
+    app.handleNetworkChange();
+    expect(first.readyState).toBe(3);
+    expect(FakeSocket.current).not.toBe(first);
+    expect(changed).toHaveBeenCalled();
+    FakeSocket.current.open();
+    expect(FakeSocket.current.last('resume')).toBeDefined();
+  });
+
+  it('keeps what you did meanwhile: your mute and your messages', async () => {
+    createApp();
+    const first = await talkingRoom();
+    first.close();
+    app.setMute(true);
+    app.sendChat('still here');
+    await vi.advanceTimersByTimeAsync(300);
+    const second = FakeSocket.current;
+    second.open();
+    expect(second.last('chat')).toBeUndefined();
+    await second.receive({ type: 'welcome', version: 1 }, resumed());
+    expect(second.last('mute')).toMatchObject({ muted: true });
+    expect(second.sent.filter((m) => m.type === 'chat')).toEqual([{ type: 'chat', text: 'still here' }]);
+    expect(state().localMuted).toBe(true);
+  });
+
+  it('joins from the start when its place is gone, and when the audio itself broke', async () => {
+    createApp();
+    const first = await talkingRoom([peer('p1', 'Mira')]);
+    first.close();
+    await vi.advanceTimersByTimeAsync(300);
+    const second = FakeSocket.current;
+    second.open();
+    await second.receive({ type: 'welcome', version: 1 }, { type: 'error', message: 'resume_failed' });
+    expect(second.last('join')).toMatchObject({ room: 'test-room', display_name: 'Tarek' });
+    await second.receive({ type: 'joined', peers: [], self_peer_id: 'me2', is_owner: false });
+    expect(state()).toMatchObject({ phase: 'room', selfPeerId: 'me2' });
+
+    (app.media as unknown as { hooks: { onFailed(): void } }).hooks.onFailed();
+    await vi.advanceTimersByTimeAsync(300);
+    FakeSocket.current.open();
+    expect(FakeSocket.current).not.toBe(second);
+    expect(FakeSocket.current.last('join')).toBeDefined();
+    expect(FakeSocket.current.last('resume')).toBeUndefined();
+  });
+
+  it('shows who is expected back', async () => {
+    createApp();
+    mount();
+    const socket = await enterRoom([peer('p1', 'Mira', { speaking: true })]);
+    await socket.receive({ type: 'peer_away', peer_id: 'p1', away: true });
+    expect(state().peers[0]).toMatchObject({ away: true, speaking: false });
+    expect(panelOf('Mira')!.textContent).toContain('Reconnecting');
+    await socket.receive({ type: 'peer_away', peer_id: 'p1', away: false });
+    expect(panelOf('Mira')!.textContent).not.toContain('Reconnecting');
+  });
+
+  it('tells others when the phone takes the microphone, and when it is back', async () => {
+    createApp();
+    const socket = await enterRoom();
+    app.microphone.onInterrupted!(true);
+    expect(state()).toMatchObject({ mic: 'held', localMuted: false });
+    expect(socket.last('mute')).toMatchObject({ muted: true });
+    app.microphone.onInterrupted!(false);
+    expect(state().mic).toBe('live');
+    expect(socket.last('mute')).toMatchObject({ muted: false });
+  });
+
+  it('goes back into the call after the phone threw the page away, but not after leaving', async () => {
+    createApp();
+    const first = await enterRoom();
+    app.setMute(true);
+    app.handlePageClosing();
+    expect(first.last('leave')).toBeDefined();
+    const call = takeSavedCall()!;
+    expect(call).toMatchObject({ roomId: 'test-room', muted: true, sessionId: first.last('join')?.session_id });
+
+    createApp().rejoin(call);
+    const second = FakeSocket.current;
+    second.open();
+    expect(second.last('join')).toMatchObject({ room: 'test-room', muted: true, session_id: call.sessionId });
+    await second.receive({ type: 'welcome', version: 1 }, { type: 'joined', peers: [], self_peer_id: 'me', is_owner: false });
+    app.leave();
+    expect(takeSavedCall()).toBeNull();
+  });
+
   it('comes back after a dropped connection with the same mute state and start time', async () => {
     createApp();
     const first = await enterRoom([peer('p1', 'Mira')]);
     app.setMute(true);
     const { joinedAt } = state();
     first.close();
+    await vi.advanceTimersByTimeAsync(1600);
     expect(state()).toMatchObject({ phase: 'room', reconnecting: true });
 
-    await vi.advanceTimersByTimeAsync(1000);
     const second = FakeSocket.current;
     expect(second).not.toBe(first);
     second.open();
@@ -278,6 +403,9 @@ describe('talking', () => {
     app.setPttActive(true);
     expect(setSending).toHaveBeenLastCalledWith(true);
     app.setPttActive(false);
+    // The end of the last word still gets through.
+    expect(setSending).toHaveBeenLastCalledWith(true);
+    await vi.advanceTimersByTimeAsync(300);
     expect(setSending).toHaveBeenLastCalledWith(false);
   });
 
@@ -298,6 +426,7 @@ describe('talking', () => {
     await vi.advanceTimersByTimeAsync(60);
     expect(state().localSpeaking).toBe(true);
     app.setPttActive(false);
+    await vi.advanceTimersByTimeAsync(300);
     expect(state().localSpeaking).toBe(false);
   });
 
@@ -452,17 +581,54 @@ describe('room screen', () => {
     expect(state().localMuted).toBe(false);
   });
 
-  it('switches to push to talk with P, and lets go when the window loses focus', async () => {
+  it.each(['p', ' '])('talks while the key "%s" is held, and lets go when the window loses focus', async (key) => {
+    createApp();
+    app.setPrefs({ pushToTalk: true });
+    mount();
+    await enterRoom();
+    press(key);
+    expect(state().pttActive).toBe(true);
+    release(key);
+    expect(state().pttActive).toBe(false);
+    press(key);
+    window.dispatchEvent(new Event('blur'));
+    expect(state().pttActive).toBe(false);
+  });
+
+  it('lets a muted person say one thing by holding P, and mutes them again', async () => {
     createApp();
     mount();
     await enterRoom();
+    app.setMute(true);
     press('p');
-    expect(state()).toMatchObject({ pttActive: true, prefs: { pushToTalk: true } });
+    expect(state().localMuted).toBe(false);
     release('p');
-    expect(state()).toMatchObject({ pttActive: false, prefs: { pushToTalk: true } });
-    press('p');
-    window.dispatchEvent(new Event('blur'));
-    expect(state().pttActive).toBe(false);
+    expect(state().localMuted).toBe(true);
+    expect(state().prefs.pushToTalk).toBe(false);
+  });
+
+  it('answers the back button itself: closes the chat, then asks before leaving', async () => {
+    createApp();
+    mount();
+    await enterRoom();
+    const goBack = async () => {
+      window.history.replaceState(null, '');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    byLabel('Open chat').click();
+    await goBack();
+    expect($('.chat').hidden).toBe(true);
+    expect(document.querySelector('dialog')).toBeNull();
+    await goBack();
+    expect($('dialog').textContent).toContain('Leave test-room?');
+    await goBack();
+    expect(document.querySelector('dialog')).toBeNull();
+    expect(state().phase).toBe('room');
+    expect(window.location.pathname).toBe('/r/test-room');
+    await goBack();
+    [...document.querySelectorAll<HTMLElement>('dialog button')].find((b) => b.textContent === 'Leave')!.click();
+    expect(state().phase).toBe('lobby');
   });
 
   it('can be muted from your own panel, which is a real button', async () => {
@@ -498,6 +664,9 @@ describe('room screen', () => {
     const socket = await enterRoom();
     expect($('.room-strip').hidden).toBe(true);
     socket.close();
+    // Most drops are over before anyone would notice.
+    expect($('.room-strip').hidden).toBe(true);
+    await vi.advanceTimersByTimeAsync(1600);
     expect($('.room-strip').hidden).toBe(false);
     expect($('.room-strip').textContent).toMatch(/Connection lost/);
   });

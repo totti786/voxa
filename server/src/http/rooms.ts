@@ -1,5 +1,6 @@
 import type http from 'http';
 import { roomState } from '../room/state.js';
+import { isPrivateId } from '../room/access.js';
 import { isClientId } from '../signaling/protocol.js';
 
 const MAX_BODY_BYTES = 4096;
@@ -50,6 +51,7 @@ async function createRoom(req: http.IncomingMessage, res: http.ServerResponse): 
   }
 
   const id = roomId.trim();
+  if (isPrivateId(id)) throw new RequestError(400, 'invalid_room');
   if (roomState.getRoom(id)) throw new RequestError(409, 'room_exists');
   roomState.createRoom(id, password, maxUsers, isClientId(input.client_id) ? input.client_id : undefined);
   sendJson(res, 201, { id, maxUsers, hasPassword: !!password });

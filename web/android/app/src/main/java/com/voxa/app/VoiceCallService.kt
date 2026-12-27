@@ -18,6 +18,7 @@ class VoiceCallService : Service() {
     companion object {
         const val CHANNEL_ID = "voxa_voice_call"
         const val NOTIFICATION_ID = 1
+        const val EXTRA_ROOM = "room"
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -36,8 +37,9 @@ class VoiceCallService : Service() {
         )
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Voxa")
-            .setContentText("In voice call")
+            .setContentTitle(intent?.getStringExtra(EXTRA_ROOM) ?: "Voxa")
+            .setContentText("You’re in the call. Tap to return.")
+            .setCategory(NotificationCompat.CATEGORY_CALL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
@@ -50,7 +52,8 @@ class VoiceCallService : Service() {
         }
 
         acquireLocks()
-        return START_STICKY
+        // The call lives in the activity, so there is nothing to bring back without it.
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -76,6 +79,7 @@ class VoiceCallService : Service() {
     }
 
     private fun acquireLocks() {
+        if (wakeLock != null) return
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "voxa:voice_call").apply {
             acquire()

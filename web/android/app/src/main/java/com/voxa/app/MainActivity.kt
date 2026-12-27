@@ -6,10 +6,11 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import com.getcapacitor.BridgeActivity
 
 class MainActivity : BridgeActivity() {
-    private var keepAliveActive = false
+    private var inCall = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         registerPlugin(VoiceCallKeepAlivePlugin::class.java)
@@ -22,6 +23,7 @@ class MainActivity : BridgeActivity() {
             )
         }
 
+        handleBack()
         requestAppPermissions()
     }
 
@@ -40,25 +42,35 @@ class MainActivity : BridgeActivity() {
         }
     }
 
-    fun setKeepAlive(active: Boolean) {
-        keepAliveActive = active
-        if (active) {
+    fun setCall(active: Boolean, keepScreenOn: Boolean) {
+        inCall = active
+        if (keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
+    /** Back goes through the page first, and then to the home screen: never out of a call. */
+    private fun handleBack() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val webView = bridge?.webView
+                if (webView?.canGoBack() == true) webView.goBack() else moveTaskToBack(true)
+            }
+        })
+    }
+
     override fun onPause() {
         super.onPause()
-        if (keepAliveActive) {
+        if (inCall) {
             bridge?.webView?.onResume()
         }
     }
 
     override fun onStop() {
         super.onStop()
-        if (keepAliveActive) {
+        if (inCall) {
             bridge?.webView?.onResume()
         }
     }

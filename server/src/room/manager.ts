@@ -12,6 +12,11 @@ export interface JoinExtras {
   sessionId?: string;
   color?: number;
   muted?: boolean;
+  resumable?: boolean;
+  audio?: boolean;
+  user?: string;
+  /** Holds the secret of a private room. */
+  host?: boolean;
 }
 
 export function joinRoom(
@@ -47,7 +52,14 @@ export function joinRoom(
     consumers: new Map(),
     sessionId: extras.sessionId,
     color: extras.color,
+    resumable: extras.resumable,
+    audio: extras.audio ?? true,
+    user: extras.user,
   };
+  if (extras.user !== undefined && room.app?.muted.has(extras.user)) {
+    peer.forceMuted = true;
+    peer.muted = true;
+  }
 
   const added = roomState.addPeer(roomId, peer);
   if (!added) {
@@ -55,7 +67,8 @@ export function joinRoom(
   }
 
   const ownerIsHere = room.ownerPeerId !== null && !!roomState.getPeer(roomId, room.ownerPeerId);
-  if (!ownerIsHere || room.creatorId === banKey) {
+  // Nobody but its host ever runs a private room, not even while they are away.
+  if (room.app ? extras.host : !ownerIsHere || room.creatorId === banKey) {
     roomState.setOwner(roomId, peerId);
   }
 

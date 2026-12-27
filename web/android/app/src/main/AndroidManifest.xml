@@ -37,6 +37,7 @@
         <service
             android:name=".VoiceCallService"
             android:foregroundServiceType="microphone"
+            android:stopWithTask="true"
             android:exported="false" />
 
         <provider

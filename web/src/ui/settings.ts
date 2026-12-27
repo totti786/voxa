@@ -1,5 +1,6 @@
 import type { VoiceApp, AppState } from '../app.js';
 import type { Theme } from '../state/prefs.js';
+import { isNativeApp } from '../config.js';
 import { openDialog } from './dialog.js';
 import { h, setText } from './dom.js';
 import { segmented, select, slider, toggle } from './fields.js';
@@ -67,7 +68,7 @@ export function openSettings(app: VoiceApp): void {
   const shortcuts = [
     ['M', 'Mute or unmute'],
     ['D', 'Turn sound off or on'],
-    ['P', 'Hold to talk'],
+    ['P', 'Hold to talk, also while muted'],
     ['C', 'Open or close chat'],
   ];
 
@@ -143,7 +144,7 @@ export function openSettings(app: VoiceApp): void {
       })
     ),
     section(
-      'Appearance',
+      'Screen',
       segmented<Theme>({
         label: 'Appearance',
         choices: [
@@ -153,7 +154,15 @@ export function openSettings(app: VoiceApp): void {
         ],
         value: prefs.theme,
         onChange: (theme) => app.setPrefs({ theme }),
-      })
+      }),
+      'wakeLock' in navigator || isNativeApp
+        ? toggle({
+            label: 'Keep the screen on during calls',
+            hint: 'Calls also go on with it off',
+            value: prefs.keepScreenOn,
+            onChange: (keepScreenOn) => app.setPrefs({ keepScreenOn }),
+          })
+        : null
     )
   );
   if (hasKeyboard) {

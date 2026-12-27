@@ -39,12 +39,17 @@ export async function createPeerTransports(
   router: Router,
   peerId: string
 ): Promise<TransportPair> {
-  const [sendTransport, recvTransport] = await Promise.all([
+  const [send, recv] = await Promise.allSettled([
     createWebRtcTransport(router, 'send'),
     createWebRtcTransport(router, 'recv'),
   ]);
-
-  return { sendTransport, recvTransport };
+  if (send.status === 'fulfilled' && recv.status === 'fulfilled') {
+    return { sendTransport: send.value, recvTransport: recv.value };
+  }
+  // Half a pair is no use, and would keep its port from somebody else.
+  if (send.status === 'fulfilled') send.value.close();
+  if (recv.status === 'fulfilled') recv.value.close();
+  throw (send.status === 'rejected' ? send : (recv as PromiseRejectedResult)).reason;
 }
 
 export function getTransportIceParams(transport: WebRtcTransport) {

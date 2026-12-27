@@ -12,6 +12,8 @@ export interface PanelView {
   self: boolean;
   owner: boolean;
   forceMuted: boolean;
+  /** Their connection dropped and they are expected back. */
+  away: boolean;
   label: string;
 }
 
@@ -71,6 +73,7 @@ export class VoicePanel {
       applyColor(this.el, view.color);
     }
     this.el.dataset.voice = view.voice;
+    this.el.classList.toggle('away', view.away);
     this.el.setAttribute('aria-label', view.label);
     this.fan.setFolded(view.voice === 'mute');
     setText(this.name, view.name);
@@ -79,10 +82,11 @@ export class VoicePanel {
       fitName(this.name, view.name);
     }
 
-    const key = `${view.self}${view.owner}${view.voice === 'mute'}${view.forceMuted}`;
+    const key = `${view.self}${view.owner}${view.voice === 'mute'}${view.forceMuted}${view.away}`;
     if (key === this.marksKey) return;
     this.marksKey = key;
     this.marks.innerHTML =
+      (view.away ? '<span>Reconnecting</span>' : '') +
       (view.voice === 'mute' ? iconSvg(view.forceMuted ? 'lock' : 'micOff', 20) : '') +
       (view.owner ? iconSvg('owner', 20) : '') +
       (view.self ? '<span>You</span>' : '');

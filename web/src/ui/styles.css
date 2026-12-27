@@ -315,7 +315,11 @@ ul { list-style: none; }
   flex-direction: column;
   height: 100%;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
+.chat-list, .chat-form textarea { user-select: text; -webkit-user-select: text; -webkit-touch-callout: default; }
 
 .room-bar { display: flex; align-items: center; gap: 8px; padding: 12px 16px 10px 24px; }
 .room-title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 14px; }
@@ -336,7 +340,7 @@ ul { list-style: none; }
 
 .room-stage { flex: 1; min-height: 0; display: flex; padding: 0 8px; }
 .mosaic-wrap { position: relative; flex: 1; min-width: 0; transition: opacity 0.3s; }
-.reconnecting .mosaic-wrap { opacity: 0.4; }
+.reconnecting .mosaic-wrap { opacity: 0.6; }
 .mosaic { position: absolute; inset: 0; }
 
 .slot {
@@ -364,7 +368,8 @@ ul { list-style: none; }
   text-align: start;
   transition: background-color 0.22s, color 0.05s 0.06s;
 }
-.slot-self .panel { -webkit-touch-callout: none; touch-action: none; }
+.slot-self .panel { touch-action: none; }
+.panel.away .panel-name, .panel.away .fan { opacity: 0.45; }
 
 /* Each name fills its own panel, so it grows and shrinks with the voice. */
 .panel .panel-name {
@@ -447,10 +452,10 @@ ul { list-style: none; }
   border-radius: var(--round-control);
   transition: background-color 0.18s, color 0.05s 0.05s;
 }
+.dock-talk { position: relative; flex: 0 1 252px; min-width: 0; }
 .dock-mic {
   gap: 10px;
-  flex: 0 1 252px;
-  min-width: 0;
+  width: 100%;
   padding: 0 18px;
   background: var(--panel);
   color: var(--on);
@@ -458,7 +463,21 @@ ul { list-style: none; }
   font-weight: 750;
   white-space: nowrap;
   touch-action: none;
+  position: relative;
+  overflow: hidden;
 }
+/* While you talk, the button fills up with your voice. */
+.dock-mic::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--panel) 78%, #000);
+  transform: scaleY(var(--level, 0));
+  transform-origin: 50% 100%;
+  opacity: 0;
+}
+.dock-mic.on-air::before { opacity: 1; }
+.dock-mic > * { position: relative; }
 .dock-mic[data-voice='mute'] { background: var(--inverse); color: var(--on-inverse); }
 .dock-mic .button-icon { flex: none; }
 .dock-button { position: relative; flex: 0 0 64px; background: var(--layer); }
@@ -492,7 +511,7 @@ ul { list-style: none; }
   text-align: center;
 }
 
-.reaction-tray, .muted-hint {
+.reaction-tray, .dock-hint, .talk-lock {
   position: absolute;
   inset-block-end: calc(100% + 4px);
   inset-inline-start: 50%;
@@ -505,7 +524,34 @@ ul { list-style: none; }
 .reaction-tray button:active { scale: 0.8; }
 .reaction-tray button:focus-visible { background: color-mix(in srgb, var(--inverse) 70%, var(--page)); }
 @media (hover: hover) { .reaction-tray button:hover { background: color-mix(in srgb, var(--inverse) 82%, var(--page)); } }
-.muted-hint { padding: 12px 20px; border-radius: 18px; background: var(--inverse); color: var(--on-inverse); font-weight: 650; white-space: nowrap; }
+.talk-lock {
+  --panel: var(--quiet);
+  --pull: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 56px;
+  padding: 0 22px;
+  border-radius: var(--round-control);
+  background: var(--inverse);
+  color: var(--on-inverse);
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  pointer-events: none;
+}
+/* Fills from below as your finger gets closer. */
+.talk-lock::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--inverse) 70%, var(--page));
+  transform: scaleY(var(--pull));
+  transform-origin: 50% 100%;
+}
+.talk-lock > span { position: relative; }
+.dock-hint { padding: 12px 20px; border-radius: 18px; background: var(--inverse); color: var(--on-inverse); font-weight: 650; white-space: nowrap; }
 
 /* ── Chat ───────────────────────────────────────────────────────────────── */
 .chat {
@@ -718,20 +764,44 @@ ul { list-style: none; }
   .room-title h1 { max-width: 100%; font-size: 1.35rem; line-height: 1.25; }
   .room-title p { font-size: 0.95rem; }
   .room-stage { padding: 0 4px; }
-  .dock { gap: 6px; padding: 8px 10px 12px; }
-  .dock-mic { flex: 1 1 0; padding: 0 10px; font-size: 1.02rem; }
-  .dock-button { flex: 0 0 56px; }
-  .dock-mic, .dock-button { height: 62px; }
+  .dock { padding: 8px 10px 12px; }
 
-  .chat { position: fixed; inset: auto 0 0; z-index: 10; width: auto; height: min(78dvh, 640px); margin: 0; border-radius: 30px 30px 0 0; padding-bottom: env(safe-area-inset-bottom); animation: slide-up 0.3s var(--swift); }
+  .chat { position: fixed; inset: auto 0 var(--keyboard, 0px); z-index: 10; width: auto; height: min(78dvh, 640px); max-height: calc(100dvh - var(--keyboard, 0px) - env(safe-area-inset-top) - 12px); margin: 0; border-radius: 30px 30px 0 0; padding-bottom: env(safe-area-inset-bottom); animation: slide-up 0.3s var(--swift); }
 
-  .dialog[open] { place-items: end stretch; padding: 40px 0 0; }
+  .chat header, .dialog-head { position: relative; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .chat header { padding-block-start: 20px; }
+  .chat header::before, .dialog-head::before { content: ''; position: absolute; inset-block-start: 9px; inset-inline-start: calc(50% - 20px); width: 40px; height: 5px; border-radius: 3px; background: var(--layer-3); }
+
+  .dialog[open] { place-items: end stretch; padding: calc(24px + env(safe-area-inset-top)) 0 var(--keyboard, 0px); }
   .dialog-sheet { max-width: none; border-radius: 32px 32px 0 0; padding-bottom: env(safe-area-inset-bottom); animation-name: slide-up; animation-duration: 0.3s; }
-  .dialog-head { padding: 16px 14px 8px 22px; }
+  .dialog-head { padding: 22px 14px 8px 22px; }
+  .dialog-body { overscroll-behavior: contain; }
   .dialog-body { padding: 4px 22px 24px; }
 }
 @keyframes slide-up { from { transform: translateY(100%); } }
-@media (max-width: 360px) { .dock-mic > span:last-child { display: none; } }
+
+/* Held upright, the microphone gets the whole width, down where your thumb is. */
+@media (max-width: 860px) and (orientation: portrait) {
+  .dock { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .dock-button { height: 56px; }
+  .dock-talk { grid-column: 1 / -1; order: 1; }
+  .dock-mic { height: 72px; font-size: 1.2rem; border-radius: 24px; }
+  .hold-to-talk .dock-mic { height: clamp(84px, 15dvh, 116px); font-size: 1.4rem; border-radius: 28px; }
+  /* Sliding up from the button lands on this, in place of the row above it. */
+  .talk-lock { inset-inline: 0; inset-block-end: calc(100% + 8px); translate: none; height: 56px; }
+  .reaction-tray { inset-inline: 10px; translate: none; }
+  .reaction-tray button { flex: 1; width: auto; }
+  .dock-hint { max-width: calc(100% - 20px); width: max-content; white-space: normal; text-align: center; }
+}
+@media (max-width: 420px) {
+  .alone { inset-block-start: 22px; inset-inline: 22px 124px; font-size: 1.05rem; line-height: 1.25; }
+  .room-bar .button { width: 48px; padding: 0; }
+  .room-bar .button > span { display: none; }
+}
+@media (max-height: 600px) and (orientation: portrait) {
+  .dock-mic { height: 64px; }
+  .dock-button, .talk-lock { height: 52px; min-height: 0; }
+}
 
 /* A phone on its side: everything in one low strip. */
 @media (max-height: 480px) and (min-width: 600px) {

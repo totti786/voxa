@@ -9,6 +9,8 @@ export interface Prefs extends MicrophoneSettings {
   speakerId: string | null;
   outputVolume: number;
   pushToTalk: boolean;
+  /** Stop the phone from switching its screen off during a call. */
+  keepScreenOn: boolean;
   joinMuted: boolean;
   cues: boolean;
   theme: Theme;
@@ -21,6 +23,12 @@ export interface Prefs extends MicrophoneSettings {
 const KEY = 'voxa-prefs';
 const LEGACY_NAME_KEY = 'voxa-username';
 const LEGACY_DEVICE_KEY = 'voxa-preferred-device';
+
+/** iPhones may take the microphone from a web page once the screen locks, so there it stays on. */
+function isApplePhone(): boolean {
+  const { userAgent = '', maxTouchPoints = 0 } = globalThis.navigator ?? {};
+  return /iPhone|iPad|iPod/.test(userAgent) || (/Macintosh/.test(userAgent) && maxTouchPoints > 1);
+}
 
 export const DEFAULT_PREFS: Prefs = {
   name: '',
@@ -35,6 +43,7 @@ export const DEFAULT_PREFS: Prefs = {
   speakerId: null,
   outputVolume: 1,
   pushToTalk: false,
+  keepScreenOn: isApplePhone(),
   joinMuted: false,
   cues: true,
   theme: 'system',

@@ -48,7 +48,10 @@ export async function produce(
   const peer = roomState.getPeer(roomId, peerId);
   if (!peer || !peer.sendTransport) return null;
 
-  const producer = await peer.sendTransport.produce({ kind, rtpParameters, appData: { peerId } });
+  const transport = peer.sendTransport;
+  const producer = await transport.produce({ kind, rtpParameters, appData: { peerId } });
+  // They can leave the voices, and even come back, while this is under way.
+  if (peer.sendTransport !== transport) return null;
   peer.producer = producer;
 
   return producer.id;
@@ -74,13 +77,16 @@ export async function createConsumer(
     return null;
   }
 
-  const consumer = await peer.recvTransport.consume({
+  const transport = peer.recvTransport;
+  const consumer = await transport.consume({
     producerId: producer.id,
     rtpCapabilities,
     paused: true,
     appData: { producerPeerId: producer.appData.peerId },
   });
 
+  // Nobody gets to hear this one, so it must not count as delivered.
+  if (peer.recvTransport !== transport || consumer.closed) return null;
   peer.consumers.set(consumer.id, consumer);
 
   return {

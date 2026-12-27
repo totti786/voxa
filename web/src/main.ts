@@ -5,6 +5,8 @@ import { registerSW } from 'virtual:pwa-register';
 import { VoiceApp } from './app.js';
 import { renderApp } from './ui/app.js';
 import { signalingUrl } from './config.js';
+import { watchPage } from './native/page.js';
+import { isOnlyTabInCall, takeSavedCall } from './state/session.js';
 
 const app = new VoiceApp(signalingUrl());
 
@@ -16,6 +18,7 @@ const updateServiceWorker = registerSW({
   onNeedRefresh: () => app.store.setState({ applyUpdate: () => void updateServiceWorker(true) }),
 });
 
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) void app.handleForegroundResume();
-});
+watchPage(app);
+
+const call = takeSavedCall();
+if (call) void isOnlyTabInCall().then((only) => only && app.rejoin(call));

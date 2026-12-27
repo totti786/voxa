@@ -13,10 +13,10 @@ export default defineConfig({
       registerType: 'prompt',
       manifest: false,
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2,wav}'],
+        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
         // Font files for alphabets most people never see load when needed.
         globIgnores: ['**/*-vietnamese-*', '**/*-latin-ext-*'],
-        navigateFallbackDenylist: [/^\/api\//, /^\/ws/],
+        navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/embed\//],
       },
     }),
   ],

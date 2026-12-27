@@ -1,10 +1,13 @@
 import { opennessFromLinear } from './level.js';
 
 const STALE_AFTER_MS = 400;
+const RESUME_AFTER_MS = 600;
 
 let boostContext: AudioContext | null = null;
 
 interface Boost {
+  context: AudioContext;
+  output: MediaStream;
   gain: GainNode;
   source: MediaStreamAudioSourceNode;
   /** Chrome only feeds a received track into web audio while an element is also playing it. */
@@ -36,6 +39,8 @@ export class RemoteVoice {
   private volume = 1;
   private lastPacketAt = 0;
   private lastSeenAt = 0;
+  private closed = false;
+  private retry: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     track: MediaStreamTrack,
@@ -43,6 +48,17 @@ export class RemoteVoice {
   ) {
     this.stream = new MediaStream([track]);
     this.player = createPlayer(this.stream);
+    // A phone pauses every player for an incoming call, a voice message, an alarm…
+    this.player.addEventListener('pause', () => {
+      clearTimeout(this.retry);
+      if (!this.closed) this.retry = setTimeout(() => void this.play(), RESUME_AFTER_MS);
+    });
+  }
+
+  /** Back from the background, or after a tap: make sure this voice can be heard. */
+  wake(): void {
+    if (boostContext && boostContext.state !== 'running') void boostContext.resume().catch(() => {});
+    void this.play();
   }
 
   async play(): Promise<void> {
@@ -82,6 +98,9 @@ export class RemoteVoice {
   }
 
   close(): void {
+    this.closed = true;
+    clearTimeout(this.retry);
+    this.boost?.context.removeEventListener('statechange', this.route);
     this.boost?.source.disconnect();
     this.boost?.gain.disconnect();
     this.boost?.pump.remove();
@@ -100,8 +119,17 @@ export class RemoteVoice {
     source.connect(gain).connect(destination);
     const pump = createPlayer(this.stream);
     pump.muted = true;
-    this.boost = { gain, source, pump };
-    this.player.srcObject = destination.stream;
-    void this.play();
+    this.boost = { context: boostContext, output: destination.stream, gain, source, pump };
+    boostContext.addEventListener('statechange', this.route);
+    this.route();
   }
+
+  /** A locked iPhone stops web audio. Better the voice at normal volume than none. */
+  private readonly route = (): void => {
+    if (!this.boost || this.closed) return;
+    const stream = this.boost.context.state === 'running' ? this.boost.output : this.stream;
+    if (this.player.srcObject === stream) return;
+    this.player.srcObject = stream;
+    void this.play();
+  };
 }

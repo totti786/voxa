@@ -1,3 +1,5 @@
+import type { Access } from './room/access.js';
+
 export interface SignalingMessage {
   type: string;
 }
@@ -18,6 +20,44 @@ export interface JoinMessage extends SignalingMessage {
   /** Index into the shared eight-colour palette. */
   color?: number;
   muted?: boolean;
+  /** This page knows how to come back to its place after a dropped connection. */
+  resumable?: boolean;
+  /** False to be in the room for chat only, and join the voices later or never. */
+  audio?: boolean;
+  /** For the private rooms of other apps: proof of who this is. */
+  access?: Access;
+}
+
+/** Join the voices, or leave them and stay in the room. */
+export interface AudioMessage extends SignalingMessage {
+  type: 'start_audio' | 'stop_audio';
+}
+
+/** The host of a private room, about one of the app's own people, here or not. */
+export interface MuteUserMessage extends SignalingMessage {
+  type: 'mute_user';
+  user: string;
+  muted: boolean;
+}
+
+export interface RemoveUserMessage extends SignalingMessage {
+  type: 'remove_user';
+  user: string;
+}
+
+/** Take back the place a dropped connection left behind, call and all. */
+export interface ResumeMessage extends SignalingMessage {
+  type: 'resume';
+  room: string;
+  session_id: string;
+  /** When the last chat message arrived, to be sent the ones missed since. */
+  chat_after?: number;
+}
+
+/** The network changed under a call: ask for a new path for the same audio. */
+export interface RestartIceMessage extends SignalingMessage {
+  type: 'restart_ice';
+  direction: 'send' | 'recv';
 }
 
 export interface OfferMessage extends SignalingMessage {
@@ -71,6 +111,8 @@ export interface ResumeConsumerMessage extends SignalingMessage {
 export interface ClientChatMessage extends SignalingMessage {
   type: 'chat';
   text: string;
+  /** The host of a private room posting for one of the others. */
+  as?: string;
 }
 
 export interface KickPeerMessage extends SignalingMessage {
@@ -97,6 +139,11 @@ export interface ReactionMessage extends SignalingMessage {
 
 export type ClientMessage =
   | JoinMessage
+  | ResumeMessage
+  | AudioMessage
+  | MuteUserMessage
+  | RemoveUserMessage
+  | RestartIceMessage
   | OfferMessage
   | AnswerMessage
   | IceMessage
@@ -120,6 +167,12 @@ export interface PeerInfo {
   is_owner?: boolean;
   force_muted?: boolean;
   color?: number;
+  /** Their connection dropped and their place is being held. */
+  away?: boolean;
+  /** Who they are to the app this private room belongs to. */
+  user?: string;
+  /** False while they are here for chat only. */
+  audio?: boolean;
 }
 
 export interface JoinedMessage extends SignalingMessage {
@@ -127,6 +180,45 @@ export interface JoinedMessage extends SignalingMessage {
   peers: PeerInfo[];
   self_peer_id: string;
   is_owner: boolean;
+  /** Muted by the host before, which a reload doesn't undo. */
+  force_muted?: boolean;
+  /** What was said lately, in private rooms only. */
+  chat?: Array<Omit<ChatMessage, 'type'>>;
+}
+
+export interface AudioStateMessage extends SignalingMessage {
+  type: 'audio_started' | 'audio_stopped';
+}
+
+export interface PeerAudioMessage extends SignalingMessage {
+  type: 'peer_audio';
+  peer_id: string;
+  audio: boolean;
+}
+
+export interface ResumedMessage extends SignalingMessage {
+  type: 'resumed';
+  peers: PeerInfo[];
+  self_peer_id: string;
+  is_owner: boolean;
+  muted: boolean;
+  force_muted: boolean;
+  /** Whether the server has us among the voices. */
+  audio: boolean;
+  /** Every voice this page should be playing, so it can drop and add as needed. */
+  consumers: Array<Omit<ConsumerCreatedMessage, 'type'>>;
+}
+
+export interface IceRestartedMessage extends SignalingMessage {
+  type: 'ice_restarted';
+  direction: 'send' | 'recv';
+  iceParameters: unknown;
+}
+
+export interface PeerAwayMessage extends SignalingMessage {
+  type: 'peer_away';
+  peer_id: string;
+  away: boolean;
 }
 
 export interface PeerJoinedMessage extends SignalingMessage {
@@ -224,6 +316,9 @@ export interface ChatMessage extends SignalingMessage {
   peer_id: string;
   text: string;
   timestamp: number;
+  /** In private rooms, who said it: they may have left, or the host posted it for them. */
+  user?: string;
+  name?: string;
 }
 
 export interface PeerForceMutedMessage extends SignalingMessage {
@@ -249,6 +344,11 @@ export interface PongMessage extends SignalingMessage {
 export type ServerMessage =
   | WelcomeMessage
   | JoinedMessage
+  | ResumedMessage
+  | AudioStateMessage
+  | PeerAudioMessage
+  | IceRestartedMessage
+  | PeerAwayMessage
   | PeerJoinedMessage
   | PeerLeftMessage
   | AnswerMessage

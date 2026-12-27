@@ -14,8 +14,13 @@ import type { ConsumerCreatedMessage, ServerMessage, TransportParamsMessage } fr
 import { RemoteVoice } from '../audio/remote.js';
 
 const CONNECT_TIMEOUT_MS = 10_000;
+/** A short hiccup heals by itself; longer than this and the path needs replacing. */
+const HICCUP_MS = 1_200;
+const REPAIR_TIMEOUT_MS = 7_000;
+const REPAIR_ATTEMPTS = 3;
 
 type Direction = 'send' | 'recv';
+const DIRECTIONS: Direction[] = ['send', 'recv'];
 
 interface PendingConnect {
   resolve: () => void;
@@ -57,6 +62,9 @@ export class MediaLink {
   private waitingConsumers: ConsumerCreatedMessage[] = [];
   private pendingProduce: Array<(data: { id: string }) => void> = [];
   private pendingConnect: Partial<Record<Direction, PendingConnect>> = {};
+  /** Whether the server can hear us right now. Audio keeps flowing without it for a while. */
+  private linked = true;
+  private repairs: Partial<Record<Direction, { timer: ReturnType<typeof setTimeout>; attempts: number }>> = {};
 
   constructor(
     private readonly signaling: SignalingClient,
@@ -66,11 +74,13 @@ export class MediaLink {
   /** Handle the messages that set up audio. Returns false for everything else. */
   async handle(msg: ServerMessage): Promise<boolean> {
     switch (msg.type) {
-      case 'router_capabilities':
-        this.device = new Device();
-        await this.device.load({ routerRtpCapabilities: msg.rtpCapabilities as RtpCapabilities });
-        this.signaling.sendRtpCapabilities(this.device.rtpCapabilities);
+      case 'router_capabilities': {
+        const device = new Device();
+        this.device = device;
+        await device.load({ routerRtpCapabilities: msg.rtpCapabilities as RtpCapabilities });
+        if (this.device === device) this.signaling.sendRtpCapabilities(device.rtpCapabilities);
         return true;
+      }
       case 'transport_params':
         this.openTransport(msg);
         return true;
@@ -80,6 +90,9 @@ export class MediaLink {
       case 'transport_failed':
         this.settleConnect(msg.direction, new Error(msg.message));
         this.hooks.onFailed();
+        return true;
+      case 'ice_restarted':
+        await this.transports[msg.direction]?.restartIce({ iceParameters: msg.iceParameters as IceParameters });
         return true;
       case 'producer_created':
         this.pendingProduce.shift()?.({ id: msg.producerId });
@@ -94,6 +107,84 @@ export class MediaLink {
       default:
         return false;
     }
+  }
+
+  /** Nothing half done, so this call can carry on over a new connection. */
+  get settled(): boolean {
+    return !!this.transports.send && !!this.transports.recv && !this.producing && !this.pendingConnect.send && !this.pendingConnect.recv;
+  }
+
+  /** The connection to the server dropped. Keep the audio going without it. */
+  unlink(): void {
+    this.linked = false;
+  }
+
+  /** Back in our place on the server: play exactly the voices it says are here. */
+  relink(consumers: Array<Omit<ConsumerCreatedMessage, 'type'>>): void {
+    this.linked = true;
+    for (const [peerId, { consumer }] of [...this.remotes]) {
+      if (!consumers.some((c) => c.consumerId === consumer.id)) this.dropPeer(peerId);
+    }
+    for (const msg of consumers) {
+      if (this.remotes.get(msg.peerId)?.consumer.id === msg.consumerId) this.signaling.resumeConsumer(msg.consumerId);
+      else if (this.transports.recv) void this.consume(this.transports.recv, { type: 'consumer_created', ...msg });
+    }
+    void this.produce();
+    for (const direction of DIRECTIONS) if (this.troubled(direction)) this.repair(direction);
+  }
+
+  /** The phone moved to another network, so the old path is gone even if nobody noticed yet. */
+  networkChanged(): void {
+    for (const direction of DIRECTIONS) this.repair(direction);
+  }
+
+  private troubled(direction: Direction): boolean {
+    const state = this.transports[direction]?.connectionState;
+    return !!this.repairs[direction] || state === 'disconnected' || state === 'failed';
+  }
+
+  /** Ask for a new path for the audio, and again if that one doesn't work either. */
+  private repair(direction: Direction, attempts = 0): void {
+    const transport = this.transports[direction];
+    // Not in use yet, so there is no path to replace.
+    if (!transport || transport.connectionState === 'new') return;
+    this.settleRepair(direction);
+    if (attempts >= REPAIR_ATTEMPTS) {
+      this.hooks.onFailed();
+      return;
+    }
+    if (this.linked) this.signaling.restartIce(direction);
+    const timer = setTimeout(() => {
+      if (this.transports[direction] !== transport) return;
+      const works = transport.connectionState === 'connected';
+      if (works) this.settleRepair(direction);
+      // While the server can't hear us, coming back will start this again.
+      else this.repair(direction, this.linked ? attempts + 1 : attempts);
+    }, REPAIR_TIMEOUT_MS);
+    this.repairs[direction] = { timer, attempts };
+  }
+
+  private settleRepair(direction: Direction): void {
+    const repair = this.repairs[direction];
+    if (repair) clearTimeout(repair.timer);
+    delete this.repairs[direction];
+  }
+
+  private watch(direction: Direction, transport: Transport): void {
+    let hiccup: ReturnType<typeof setTimeout> | undefined;
+    transport.on('connectionstatechange', (state) => {
+      clearTimeout(hiccup);
+      if (this.transports[direction] !== transport) return;
+      if (state === 'connected') this.settleRepair(direction);
+      if (this.repairs[direction]) return;
+      if (state === 'failed') this.repair(direction);
+      if (state === 'disconnected') {
+        this.signaling.probe();
+        hiccup = setTimeout(() => {
+          if (this.transports[direction] === transport && !this.repairs[direction]) this.repair(direction);
+        }, HICCUP_MS);
+      }
+    });
   }
 
   /** The track to send. Can be swapped during a call, for example to change microphone. */
@@ -139,12 +230,21 @@ export class MediaLink {
 
   /** Try again after the browser blocked sound. Call from a tap. */
   playAll(): void {
-    for (const { voice } of this.remotes.values()) void voice.play();
+    for (const { voice } of this.remotes.values()) voice.wake();
   }
 
   /** How open someone's voice is, or null when it can't be measured. */
   level(peerId: string): number | null {
     return this.remotes.get(peerId)?.voice.level() ?? null;
+  }
+
+  /** How loud the outgoing track is, 0–1, measured by the browser's own sender. */
+  async sentLevel(): Promise<number> {
+    let level = 0;
+    (await this.producer?.getStats())?.forEach((report) => {
+      if (report.type === 'media-source' && typeof report.audioLevel === 'number') level = report.audioLevel;
+    });
+    return level;
   }
 
   dropPeer(peerId: string): void {
@@ -179,6 +279,8 @@ export class MediaLink {
     this.transports.send?.close();
     this.transports.recv?.close();
     this.transports = {};
+    for (const direction of DIRECTIONS) this.settleRepair(direction);
+    this.linked = true;
     this.device = null;
     this.waitingConsumers = [];
     this.pendingProduce = [];
@@ -211,9 +313,7 @@ export class MediaLink {
       this.pendingConnect[direction] = { resolve, reject, timer };
       this.signaling.connectTransport(direction, dtlsParameters);
     });
-    transport.on('connectionstatechange', (state) => {
-      if (state === 'failed' && this.transports[direction] === transport) this.hooks.onFailed();
-    });
+    this.watch(direction, transport);
 
     if (direction === 'send') {
       transport.on('produce', ({ rtpParameters }, resolve) => {
@@ -240,7 +340,7 @@ export class MediaLink {
   private async produce(): Promise<void> {
     const transport = this.transports.send;
     const track = this.track;
-    if (!transport || !track || this.producer || this.producing) return;
+    if (!this.linked || !transport || !track || this.producer || this.producing) return;
     this.producing = true;
     // A disabled track starts the producer paused, so joining muted never leaks a word.
     track.enabled = this.sending;

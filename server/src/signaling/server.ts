@@ -5,21 +5,28 @@ import { validateClientMessage, encodeServerMessage, PROTOCOL_VERSION } from './
 import type { Router } from 'mediasoup/types';
 import { joinRoom, leaveRoom, setMute, transferOwnership, kickPeer, forceMutePeer } from '../room/manager.js';
 import { roomState } from '../room/state.js';
-import { createRouter, getRouter } from '../sfu/router.js';
+import type { Peer, Room } from '../room/state.js';
+import { isPrivateId, privateRoomId, ticketFits } from '../room/access.js';
+import { closeRouter, createRouter, getRouter } from '../sfu/router.js';
 import { createPeerTransports } from '../sfu/peer.js';
 import { connectTransport, produce, createConsumer } from '../sfu/integration.js';
 import { loadConfig, buildIceServers } from '../config.js';
 import { clientIp } from './clientIp.js';
 import { RateLimiter } from './rateLimit.js';
-import type { ServerMessage } from '../types.js';
+import type { JoinMessage, ServerMessage } from '../types.js';
 
 interface ClientContext {
   peerId: string;
   roomId: string | null;
   ws: WebSocket;
   ip: string;
+  origin: string;
   lastActivityAt: number;
+  timedOut?: boolean;
 }
+
+/** What a browser sends when its page is closed or left. */
+const GOING_AWAY = 1001;
 
 const clients = new Map<WebSocket, ClientContext>();
 const routerLocks = new Map<string, Promise<Router>>();
@@ -27,9 +34,18 @@ const routerLocks = new Map<string, Promise<Router>>();
 // Joining a full room and talking normally stays far below these. The address
 // limit is generous because one address can be a whole household or office.
 const peerLimiter = new RateLimiter(60, 10_000);
+/** The host of a private room may post chat for everyone in it. */
+const hostLimiter = new RateLimiter(300, 10_000);
 const ipLimiter = new RateLimiter(1200, 60_000);
 const chatLimiter = new RateLimiter(8, 10_000);
 const reactionLimiter = new RateLimiter(12, 10_000);
+
+/** How long someone's place, and the call in it, is held after their connection drops. */
+let holdMs = 60_000;
+/** Most drops are over within this time, so nobody needs to hear about them. */
+let awayAfterMs = 4_000;
+let siteOrigins: string[] = [];
+let appOrigins: string[] = [];
 
 export function createSignalingServer(options: {
   port?: number;
@@ -37,7 +53,15 @@ export function createSignalingServer(options: {
   idleTimeoutMs?: number;
   idleCheckIntervalMs?: number;
   allowedOrigins?: string[];
+  appOrigins?: string[];
+  heartbeatMs?: number;
+  holdMs?: number;
+  awayAfterMs?: number;
 }): WebSocketServer {
+  holdMs = options.holdMs ?? holdMs;
+  awayAfterMs = options.awayAfterMs ?? awayAfterMs;
+  siteOrigins = options.allowedOrigins ?? [];
+  appOrigins = options.appOrigins ?? [];
   const wss = new WebSocketServer({ ...options, maxPayload: 65536 });
   const idleTimeoutMs = options.idleTimeoutMs ?? 60000;
   const idleCheckIntervalMs = options.idleCheckIntervalMs ?? 5000;
@@ -47,19 +71,29 @@ export function createSignalingServer(options: {
     for (const ctx of clients.values()) {
       if (now - ctx.lastActivityAt > idleTimeoutMs) {
         console.warn(`[WS] Idle timeout for peer ${ctx.peerId}`);
-        ctx.ws.close(1001, 'idle_timeout');
+        ctx.timedOut = true;
+        ctx.ws.close(GOING_AWAY, 'idle_timeout');
+        // A connection that has gone quiet won't answer the goodbye either.
+        setTimeout(() => ctx.ws.terminate(), 2000).unref();
       }
     }
     ipLimiter.prune(now);
   }, idleCheckIntervalMs);
 
+  // Browsers answer these by themselves, even when a phone in a pocket has slowed
+  // the page's own timers right down.
+  const heartbeat = setInterval(() => {
+    for (const { ws } of clients.values()) if (ws.readyState === WebSocket.OPEN) ws.ping();
+  }, options.heartbeatMs ?? 15_000);
+
   wss.on('close', () => {
     clearInterval(idleCheckTimer);
+    clearInterval(heartbeat);
   });
 
   wss.on('connection', (ws, req) => {
-    const origin = req.headers.origin;
-    if (options.allowedOrigins?.length && (!origin || !options.allowedOrigins.includes(origin))) {
+    const origin = req.headers.origin ?? '';
+    if (siteOrigins.length && !siteOrigins.includes(origin) && !appOrigins.includes(origin)) {
       ws.close(1008, 'origin_not_allowed');
       return;
     }
@@ -70,10 +104,15 @@ export function createSignalingServer(options: {
       req.headers['cf-connecting-ip']
     );
     const now = Date.now();
-    clients.set(ws, { peerId, roomId: null, ws, ip, lastActivityAt: now });
+    clients.set(ws, { peerId, roomId: null, ws, ip, origin, lastActivityAt: now });
 
     // Send protocol version handshake immediately
     send(ws, { type: 'welcome', version: PROTOCOL_VERSION });
+
+    ws.on('pong', () => {
+      const ctx = clients.get(ws);
+      if (ctx) ctx.lastActivityAt = Date.now();
+    });
 
     ws.on('message', (raw) => {
       const now = Date.now();
@@ -86,7 +125,7 @@ export function createSignalingServer(options: {
         ws.close(1008, 'ip_rate_limited');
         return;
       }
-      if (!peerLimiter.allow(peerId, now)) {
+      if (!(runsAppRoom(ctx) ? hostLimiter : peerLimiter).allow(peerId, now)) {
         send(ws, { type: 'error', message: 'rate_limited' });
         ws.close(1008, 'rate_limited');
         return;
@@ -118,15 +157,16 @@ export function createSignalingServer(options: {
       });
     });
 
-    ws.on('close', () => {
+    ws.on('close', (code) => {
       const ctx = clients.get(ws);
-      if (ctx && ctx.roomId) {
-        handlePeerLeave(ctx.roomId, ctx.peerId);
-      }
       clients.delete(ws);
       peerLimiter.forget(peerId);
-      chatLimiter.forget(peerId);
-      reactionLimiter.forget(peerId);
+      hostLimiter.forget(peerId);
+      if (ctx?.roomId) {
+        const closedPage = code === GOING_AWAY && !ctx.timedOut;
+        if (!closedPage && roomState.getPeer(ctx.roomId, ctx.peerId)?.resumable) holdPlace(ctx.roomId, ctx.peerId);
+        else handlePeerLeave(ctx.roomId, ctx.peerId);
+      }
     });
   });
 
@@ -144,12 +184,22 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
         send(ws, { type: 'error', message: 'already_in_room' });
         return;
       }
+      const refusal = msg.access || isPrivateId(msg.room) ? admitToAppRoom(ctx, msg) : null;
+      if (refusal || (!msg.access && siteOrigins.length && !siteOrigins.includes(ctx.origin))) {
+        send(ws, { type: 'error', message: refusal ?? 'app_refused' });
+        return;
+      }
       if (msg.session_id) dropGhost(msg.room, msg.session_id);
+      if (msg.access) replaceUser(msg.room, msg.access.user);
       const previousOwner = roomState.getRoom(msg.room)?.ownerPeerId ?? null;
       const result = joinRoom(msg.room, ctx.peerId, msg.display_name, ctx.peerId, msg.password, msg.client_id, {
         sessionId: msg.session_id,
         color: msg.color,
         muted: msg.muted,
+        resumable: msg.resumable && !!msg.session_id,
+        audio: msg.audio,
+        user: msg.access?.user,
+        host: !!msg.access?.secret,
       });
       if (!result.success) {
         send(ws, { type: 'error', message: result.error || 'join_failed' });
@@ -157,51 +207,17 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
       }
       ctx.roomId = msg.room;
 
-      let router = getRouter(msg.room);
-      if (!router) {
-        let lock = routerLocks.get(msg.room);
-        if (!lock) {
-          lock = createRouter(msg.room).finally(() => {
-            routerLocks.delete(msg.room);
-          });
-          routerLocks.set(msg.room, lock);
-        }
-        router = await lock;
-      }
-
-      send(ws, { type: 'router_capabilities', rtpCapabilities: router.rtpCapabilities });
-
-      const transports = await createPeerTransports(router, ctx.peerId);
       const peer = roomState.getPeer(msg.room, ctx.peerId);
-      if (!peer) {
-        // They left while the transports were being made.
-        transports.sendTransport.close();
-        transports.recvTransport.close();
+      if (!peer) return;
+      try {
+        if (msg.audio && !(await openAudio(ws, msg.room, peer))) return;
+      } catch (err) {
+        console.error('[SERVER] No room for another voice:', err);
+        ctx.roomId = null;
+        handlePeerLeave(msg.room, peer.id);
+        send(ws, { type: 'error', message: 'join_failed' });
         return;
       }
-      const config = loadConfig();
-      const iceServers = buildIceServers(config);
-      peer.sendTransport = transports.sendTransport;
-      peer.recvTransport = transports.recvTransport;
-
-      send(ws, {
-        type: 'transport_params',
-        direction: 'send',
-        id: transports.sendTransport.id,
-        iceParameters: transports.sendTransport.iceParameters,
-        iceCandidates: transports.sendTransport.iceCandidates,
-        dtlsParameters: transports.sendTransport.dtlsParameters,
-        iceServers,
-      });
-      send(ws, {
-        type: 'transport_params',
-        direction: 'recv',
-        id: transports.recvTransport.id,
-        iceParameters: transports.recvTransport.iceParameters,
-        iceCandidates: transports.recvTransport.iceCandidates,
-        dtlsParameters: transports.recvTransport.dtlsParameters,
-        iceServers,
-      });
 
       const room = roomState.getRoom(msg.room);
       send(ws, {
@@ -209,12 +225,105 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
         peers: result.peers || [],
         self_peer_id: ctx.peerId,
         is_owner: room ? room.ownerPeerId === ctx.peerId : false,
+        ...(peer.forceMuted ? { force_muted: true } : {}),
+        ...(room?.app ? { chat: (room.recentChat ?? []).map(({ peerId, ...said }) => ({ peer_id: peerId, ...said })) } : {}),
       });
 
       broadcast(msg.room, { type: 'peer_joined', peer: roomState.toPeerInfo(peer, room) }, ctx.peerId);
       if (previousOwner && previousOwner !== ctx.peerId && room?.ownerPeerId === ctx.peerId) {
         broadcast(msg.room, { type: 'ownership_changed', peer_id: ctx.peerId }, ctx.peerId);
       }
+      break;
+    }
+    case 'resume': {
+      const peer = ctx.roomId ? undefined : roomState.findPeerBySession(msg.room, msg.session_id);
+      if (!peer?.resumable) {
+        send(ws, { type: 'error', message: 'resume_failed' });
+        return;
+      }
+      takePlace(ctx, msg.room, peer);
+      const room = roomState.getRoom(msg.room);
+      send(ws, {
+        type: 'resumed',
+        peers: roomState.getPeers(msg.room).filter((p) => p !== peer).map((p) => roomState.toPeerInfo(p, room)),
+        self_peer_id: peer.id,
+        is_owner: room?.ownerPeerId === peer.id,
+        muted: peer.muted,
+        force_muted: peer.forceMuted ?? false,
+        audio: peer.audio !== false,
+        consumers: Array.from(peer.consumers.values(), (consumer) => ({
+          consumerId: consumer.id,
+          producerId: consumer.producerId,
+          peerId: (consumer.appData as { producerPeerId: string }).producerPeerId,
+          kind: consumer.kind,
+          rtpParameters: consumer.rtpParameters,
+        })),
+      });
+      const missed = msg.chat_after === undefined ? [] : (room?.recentChat ?? []).filter((c) => c.timestamp > msg.chat_after!);
+      for (const { peerId, ...said } of missed) {
+        if (peerId !== peer.id) send(ws, { type: 'chat', peer_id: peerId, ...said });
+      }
+      // Someone may have started sending while there was nobody to tell.
+      await createConsumersForPeer(msg.room, peer.id);
+      break;
+    }
+    case 'start_audio': {
+      const peer = ctx.roomId ? roomState.getPeer(ctx.roomId, ctx.peerId) : undefined;
+      // A page asks one thing at a time and waits for the answer.
+      if (!ctx.roomId || !peer || peer.audioStarting) return;
+      const { roomId } = ctx;
+      if (peer.audio === false) {
+        peer.audio = true;
+        try {
+          if (!(await openAudio(ws, roomId, peer))) return;
+        } catch (err) {
+          console.error('[SERVER] No room for another voice:', err);
+          peer.audio = false;
+          send(ws, { type: 'error', message: 'audio_unavailable' });
+          return;
+        }
+        broadcast(roomId, { type: 'peer_audio', peer_id: peer.id, audio: true }, peer.id);
+      }
+      send(ws, { type: 'audio_started' });
+      break;
+    }
+    case 'stop_audio': {
+      const peer = ctx.roomId ? roomState.getPeer(ctx.roomId, ctx.peerId) : undefined;
+      if (!ctx.roomId || !peer || peer.audioStarting) return;
+      if (peer.audio !== false) {
+        peer.audio = false;
+        closeAudio(ctx.roomId, peer);
+        broadcast(ctx.roomId, { type: 'peer_audio', peer_id: peer.id, audio: false }, peer.id);
+      }
+      send(ws, { type: 'audio_stopped' });
+      break;
+    }
+    case 'mute_user': {
+      const app = runsAppRoom(ctx);
+      if (!app || !ctx.roomId) { send(ws, { type: 'error', message: 'not_owner' }); return; }
+      if (msg.muted) app.muted.add(msg.user);
+      else app.muted.delete(msg.user);
+      const peer = roomState.findPeerByUser(ctx.roomId, msg.user);
+      if (peer && peer.id !== ctx.peerId && !!peer.forceMuted !== msg.muted) await muteForAll(ctx.roomId, peer.id, msg.muted);
+      break;
+    }
+    case 'remove_user': {
+      const app = runsAppRoom(ctx);
+      if (!app || !ctx.roomId) { send(ws, { type: 'error', message: 'not_owner' }); return; }
+      const peer = roomState.findPeerByUser(ctx.roomId, msg.user);
+      if (peer?.id === ctx.peerId) return;
+      app.removed.add(msg.user);
+      if (peer) sendAway(ctx.roomId, peer.id, 'kicked_by_owner');
+      break;
+    }
+    case 'restart_ice': {
+      const peer = ctx.roomId ? roomState.getPeer(ctx.roomId, ctx.peerId) : undefined;
+      const transport = msg.direction === 'send' ? peer?.sendTransport : peer?.recvTransport;
+      if (!transport || transport.closed) {
+        send(ws, { type: 'transport_failed', direction: msg.direction, message: 'restart_ice_failed' });
+        return;
+      }
+      send(ws, { type: 'ice_restarted', direction: msg.direction, iceParameters: await transport.restartIce() });
       break;
     }
     case 'leave': {
@@ -245,31 +354,17 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
       if (!ctx.roomId) { send(ws, { type: 'error', message: 'not_in_room' }); return; }
       const room = roomState.getRoom(ctx.roomId);
       if (!room || room.ownerPeerId !== ctx.peerId) { send(ws, { type: 'error', message: 'not_owner' }); return; }
-      const targetCtx = findClientByPeerId(msg.peer_id);
-      if (!targetCtx || targetCtx.roomId !== ctx.roomId || targetCtx === ctx) return;
+      if (msg.peer_id === ctx.peerId || !roomState.getPeer(ctx.roomId, msg.peer_id)) return;
       // Ban first: once the peer has left, the room no longer knows who to ban.
       kickPeer(ctx.roomId, msg.peer_id);
-      send(targetCtx.ws, { type: 'kicked', reason: 'kicked_by_owner' });
-      targetCtx.roomId = null;
-      setTimeout(() => {
-        if (targetCtx.ws.readyState === WebSocket.OPEN) {
-          targetCtx.ws.close(1008, 'kicked');
-        }
-      }, 2000);
-      handlePeerLeave(ctx.roomId, msg.peer_id, 'kicked');
+      sendAway(ctx.roomId, msg.peer_id, 'kicked_by_owner');
       break;
     }
     case 'force_mute': {
       if (!ctx.roomId) { send(ws, { type: 'error', message: 'not_in_room' }); return; }
       const room = roomState.getRoom(ctx.roomId);
       if (!room || room.ownerPeerId !== ctx.peerId) { send(ws, { type: 'error', message: 'not_owner' }); return; }
-      if (forceMutePeer(ctx.roomId, msg.peer_id, msg.muted)) {
-        const producer = roomState.getPeer(ctx.roomId, msg.peer_id)?.producer;
-        if (msg.muted) await producer?.pause();
-        else await producer?.resume();
-        broadcast(ctx.roomId, { type: 'peer_force_muted', peer_id: msg.peer_id, muted: msg.muted });
-        broadcast(ctx.roomId, { type: 'peer_mute', peer_id: msg.peer_id, muted: msg.muted });
-      }
+      await muteForAll(ctx.roomId, msg.peer_id, msg.muted);
       break;
     }
     case 'chat': {
@@ -277,11 +372,25 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
         send(ws, { type: 'error', message: 'not_in_room' });
         return;
       }
-      if (!chatLimiter.allow(ctx.peerId, Date.now())) {
+      const app = roomState.getRoom(ctx.roomId)?.app;
+      const isHost = !!runsAppRoom(ctx);
+      if (app && !isHost && (app.hostChat || msg.as !== undefined)) {
+        send(ws, { type: 'error', message: 'host_only' });
+        return;
+      }
+      const author = app && msg.as !== undefined ? roomState.findPeerByUser(ctx.roomId, msg.as) : roomState.getPeer(ctx.roomId, ctx.peerId);
+      if (!author) {
+        send(ws, { type: 'error', message: 'peer_not_found' });
+        return;
+      }
+      if (!chatLimiter.allow(author.id, Date.now())) {
         send(ws, { type: 'error', message: 'chat_rate_limited' });
         return;
       }
-      broadcast(ctx.roomId, { type: 'chat', peer_id: ctx.peerId, text: msg.text, timestamp: Date.now() }, ctx.peerId);
+      const timestamp = Date.now();
+      const said = { text: msg.text, timestamp, ...(app ? { user: author.user, name: author.displayName } : {}) };
+      roomState.rememberChat(ctx.roomId, { peerId: ctx.peerId, ...said });
+      broadcast(ctx.roomId, { type: 'chat', peer_id: ctx.peerId, ...said }, ctx.peerId);
       break;
     }
     case 'reaction': {
@@ -294,9 +403,12 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
         send(ws, { type: 'error', message: 'not_in_room' });
         return;
       }
+      const pair = roomState.getPeer(ctx.roomId, ctx.peerId);
+      const transport = msg.direction === 'send' ? pair?.sendTransport : pair?.recvTransport;
       try {
         const dtlsParams = (msg.dtlsParameters || {}) as Parameters<import('mediasoup/types').WebRtcTransport['connect']>[0]['dtlsParameters'];
         const ok = await connectTransport(ctx.roomId, ctx.peerId, msg.direction, dtlsParams);
+        if (transport?.closed) return;
         if (!ok) {
           send(ws, { type: 'transport_failed', direction: msg.direction, message: 'connect_transport_failed' });
           return;
@@ -306,6 +418,8 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
           await createConsumersForPeer(ctx.roomId, ctx.peerId);
         }
       } catch (err) {
+        // Closed by them leaving the voices: not a failure, and the next try is none of its business.
+        if (transport?.closed) return;
         console.error('[SERVER] connect_transport error:', err);
         send(ws, { type: 'transport_failed', direction: msg.direction, message: 'connect_transport_error' });
       }
@@ -327,16 +441,17 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
       if (producerPeer && producerPeer.producer) {
         // A reconnect must not be a way around the owner's mute.
         if (producerPeer.forceMuted) await producerPeer.producer.pause();
+        // Kept apart from ctx: a call can move to a new connection.
+        const { roomId, peerId } = ctx;
         producerPeer.producer.on('@close', () => {
-          if (!ctx.roomId) return;
-          const stillHere = roomState.getPeer(ctx.roomId, ctx.peerId);
+          const stillHere = roomState.getPeer(roomId, peerId);
           if (!stillHere) return;
-          broadcast(ctx.roomId, { type: 'producer_closed', producerId, peerId: ctx.peerId }, ctx.peerId);
-          const otherPeers = roomState.getPeers(ctx.roomId).filter((p) => p.id !== ctx.peerId);
+          broadcast(roomId, { type: 'producer_closed', producerId, peerId: peerId }, peerId);
+          const otherPeers = roomState.getPeers(roomId).filter((p) => p.id !== peerId);
           for (const otherPeer of otherPeers) {
             if (otherPeer.consumers) {
               for (const [consumerId, consumer] of otherPeer.consumers) {
-                if (consumer.appData && (consumer.appData as Record<string, unknown>).producerPeerId === ctx.peerId) {
+                if (consumer.appData && (consumer.appData as Record<string, unknown>).producerPeerId === peerId) {
                   consumer.close();
                   otherPeer.consumers.delete(consumerId);
                 }
@@ -389,6 +504,121 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
   }
 }
 
+/** Whether this may join a private room. Answers null, or why not. */
+function admitToAppRoom(ctx: ClientContext, msg: JoinMessage): string | null {
+  const { access } = msg;
+  if (!appOrigins.includes(ctx.origin)) return 'app_refused';
+  if (!access) return 'bad_ticket';
+  if (access.secret) {
+    if (privateRoomId(access.secret) !== msg.room) return 'bad_ticket';
+    roomState.openAppRoom(msg.room, access.secret, !!access.hostChat);
+    return null;
+  }
+  const app = roomState.getRoom(msg.room)?.app;
+  // Not opened by its host yet, or gone in a restart: worth asking again.
+  if (!app) return 'no_room';
+  if (!access.ticket || !ticketFits(app.secret, access.user, access.ticket)) return 'bad_ticket';
+  return app.removed.has(access.user) ? 'banned' : null;
+}
+
+/** The private room this connection is the host of, if any. */
+function runsAppRoom(ctx: ClientContext): Room['app'] {
+  const room = ctx.roomId ? roomState.getRoom(ctx.roomId) : undefined;
+  return room?.app && room.ownerPeerId === ctx.peerId ? room.app : undefined;
+}
+
+/** The same person from another page takes over, rather than being there twice. */
+function replaceUser(roomId: string, user: string): void {
+  const before = roomState.findPeerByUser(roomId, user);
+  if (before) sendAway(roomId, before.id, 'replaced');
+}
+
+/** Take someone out of a room and tell them why, if there is still anyone to tell. */
+function sendAway(roomId: string, peerId: string, reason: 'kicked_by_owner' | 'replaced'): void {
+  const target = findClientByPeerId(peerId);
+  if (target) {
+    send(target.ws, { type: 'kicked', reason });
+    target.roomId = null;
+    setTimeout(() => {
+      if (target.ws.readyState === WebSocket.OPEN) target.ws.close(1008, 'kicked');
+    }, 2000);
+  }
+  handlePeerLeave(roomId, peerId, reason === 'replaced' ? undefined : 'kicked');
+}
+
+async function muteForAll(roomId: string, peerId: string, muted: boolean): Promise<void> {
+  if (!forceMutePeer(roomId, peerId, muted)) return;
+  const producer = roomState.getPeer(roomId, peerId)?.producer;
+  if (muted) await producer?.pause();
+  else await producer?.resume();
+  broadcast(roomId, { type: 'peer_force_muted', peer_id: peerId, muted });
+  broadcast(roomId, { type: 'peer_mute', peer_id: peerId, muted });
+}
+
+/** Set up both directions of someone's audio. False if they left in the meantime. */
+async function openAudio(ws: WebSocket, roomId: string, peer: Peer): Promise<boolean> {
+  peer.audioStarting = true;
+  try {
+    let router = getRouter(roomId);
+    if (!router) {
+      let lock = routerLocks.get(roomId);
+      if (!lock) {
+        lock = createRouter(roomId).finally(() => routerLocks.delete(roomId));
+        routerLocks.set(roomId, lock);
+      }
+      router = await lock;
+    }
+    send(ws, { type: 'router_capabilities', rtpCapabilities: router.rtpCapabilities });
+
+    const { sendTransport, recvTransport } = await createPeerTransports(router, peer.id);
+    if (roomState.getPeer(roomId, peer.id) !== peer) {
+      sendTransport.close();
+      recvTransport.close();
+      return false;
+    }
+    peer.sendTransport = sendTransport;
+    peer.recvTransport = recvTransport;
+
+    const iceServers = buildIceServers(loadConfig());
+    for (const [direction, transport] of [['send', sendTransport], ['recv', recvTransport]] as const) {
+      send(ws, {
+        type: 'transport_params',
+        direction,
+        id: transport.id,
+        iceParameters: transport.iceParameters,
+        iceCandidates: transport.iceCandidates,
+        dtlsParameters: transport.dtlsParameters,
+        iceServers,
+      });
+    }
+    return true;
+  } finally {
+    peer.audioStarting = false;
+  }
+}
+
+/** Take someone's audio down, whether they leave the room or only the voices. */
+function closeAudio(roomId: string, peer: Peer): void {
+  peer.producer?.close();
+  peer.consumers.forEach((consumer) => consumer.close());
+  peer.consumers.clear();
+  peer.sendTransport?.close();
+  peer.recvTransport?.close();
+  peer.producer = undefined;
+  peer.sendTransport = undefined;
+  peer.recvTransport = undefined;
+  peer.rtpCapabilities = undefined;
+
+  for (const other of roomState.getPeers(roomId)) {
+    if (other === peer) continue;
+    for (const [consumerId, consumer] of other.consumers ?? []) {
+      if ((consumer.appData as Record<string, unknown> | undefined)?.producerPeerId !== peer.id) continue;
+      consumer.close();
+      other.consumers.delete(consumerId);
+    }
+  }
+}
+
 /** A dropped connection can linger until its timeout; the same page coming back replaces it. */
 function dropGhost(roomId: string, sessionId: string): void {
   const ghost = roomState.findPeerBySession(roomId, sessionId);
@@ -399,28 +629,48 @@ function dropGhost(roomId: string, sessionId: string): void {
   ghostCtx?.ws.close(1000, 'replaced');
 }
 
+/** Keep someone in the room, audio included, while their page finds its way back. */
+function holdPlace(roomId: string, peerId: string): void {
+  const peer = roomState.getPeer(roomId, peerId);
+  if (!peer) return;
+  releaseHold(peer);
+  peer.awayTimer = setTimeout(() => {
+    peer.away = true;
+    broadcast(roomId, { type: 'peer_away', peer_id: peerId, away: true });
+  }, awayAfterMs);
+  peer.holdTimer = setTimeout(() => handlePeerLeave(roomId, peerId), holdMs);
+}
+
+function releaseHold(peer: Peer): void {
+  clearTimeout(peer.awayTimer);
+  clearTimeout(peer.holdTimer);
+  peer.awayTimer = undefined;
+  peer.holdTimer = undefined;
+}
+
+/** Put a new connection in the place of the one that dropped, which may still look open. */
+function takePlace(ctx: ClientContext, roomId: string, peer: Peer): void {
+  const before = findClientByPeerId(peer.id);
+  if (before && before !== ctx) {
+    before.roomId = null;
+    before.ws.terminate();
+  }
+  releaseHold(peer);
+  ctx.peerId = peer.id;
+  ctx.roomId = roomId;
+  if (peer.away) {
+    peer.away = false;
+    broadcast(roomId, { type: 'peer_away', peer_id: peer.id, away: false }, peer.id);
+  }
+}
+
 function handlePeerLeave(roomId: string, peerId: string, reason?: 'kicked'): void {
+  chatLimiter.forget(peerId);
+  reactionLimiter.forget(peerId);
   const peer = roomState.getPeer(roomId, peerId);
   if (peer) {
-    if (peer.producer) {
-      peer.producer.close();
-    }
-    peer.consumers.forEach((c) => c.close());
-    peer.consumers.clear();
-    if (peer.sendTransport) peer.sendTransport.close();
-    if (peer.recvTransport) peer.recvTransport.close();
-  }
-
-  const peers = roomState.getPeers(roomId).filter((p) => p.id !== peerId);
-  for (const otherPeer of peers) {
-    if (otherPeer.consumers) {
-      for (const [consumerId, consumer] of otherPeer.consumers) {
-        if (consumer.appData && (consumer.appData as Record<string, unknown>).producerPeerId === peerId) {
-          consumer.close();
-          otherPeer.consumers.delete(consumerId);
-        }
-      }
-    }
+    releaseHold(peer);
+    closeAudio(roomId, peer);
   }
 
   const room = roomState.getRoom(roomId);
@@ -431,8 +681,9 @@ function handlePeerLeave(roomId: string, peerId: string, reason?: 'kicked'): voi
   leaveRoom(roomId, peerId);
   broadcast(roomId, { type: 'peer_left', peer_id: peerId, ...(reason ? { reason } : {}) });
 
+  // The host of a private room comes back to it; until then nobody runs it.
   if (wasOwner) {
-    const nextOwner = roomState.getLongestTenurePeer(roomId);
+    const nextOwner = room?.app ? undefined : roomState.getLongestTenurePeer(roomId);
     if (nextOwner) {
       for (const liftedId of roomState.clearForceMutedFlags(roomId)) {
         void roomState.getPeer(roomId, liftedId)?.producer?.resume();
@@ -445,9 +696,7 @@ function handlePeerLeave(roomId: string, peerId: string, reason?: 'kicked'): voi
     }
   }
 
-  if (isLastPeer) {
-    import('../sfu/router.js').then(({ closeRouter }) => closeRouter(roomId));
-  }
+  if (isLastPeer) closeRouter(roomId);
 }
 
 async function createConsumersForPeer(roomId: string, peerId: string): Promise<void> {
@@ -456,15 +705,15 @@ async function createConsumersForPeer(roomId: string, peerId: string): Promise<v
 
   const existingPeers = roomState.getPeers(roomId).filter((p) => p.id !== peerId && p.producer);
   for (const existingPeer of existingPeers) {
-    const hasConsumer = Array.from(peer.consumers.values()).some(
-      (c) => c.producerId === existingPeer.producer!.id
-    );
+    const { producer } = existingPeer;
+    if (!producer || producer.closed) continue;
+    const hasConsumer = Array.from(peer.consumers.values()).some((c) => c.producerId === producer.id);
     if (hasConsumer) continue;
 
-    const consumerInfo = await createConsumer(roomId, peerId, existingPeer.producer!);
+    const consumerInfo = await createConsumer(roomId, peerId, producer);
     if (!consumerInfo) continue;
     const ctx = findClientByPeerId(peerId);
-    if (!ctx) continue;
+    if (!ctx) continue; // Told about it when they resume.
     send(ctx.ws, {
       type: 'consumer_created',
       consumerId: consumerInfo.consumerId,

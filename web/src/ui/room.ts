@@ -1,7 +1,9 @@
 import type { VoiceApp, AppState } from '../app.js';
 import type { PeerInfo } from '../types.js';
 import { roomLink, showRoomInAddress } from '../config.js';
+import { catchBack } from './back.js';
 import { createChat } from './chat.js';
+import { closeTopDialog, openDialog } from './dialog.js';
 import { h, motionAllowed, setText } from './dom.js';
 import { iconSvg, setIcon } from './icons.js';
 import type { IconName } from './icons.js';
@@ -11,6 +13,8 @@ import { VoicePanel } from './panel.js';
 import type { Voice } from './panel.js';
 import { openPerson } from './person.js';
 import { openSettings } from './settings.js';
+import { sheetsInUse } from './sheet.js';
+import { createTalk } from './talk.js';
 import type { Screen } from './app.js';
 
 const SELF = 'self';
@@ -29,6 +33,7 @@ interface Member {
   voice: Voice;
   owner: boolean;
   forceMuted: boolean;
+  away: boolean;
 }
 
 function peerVoice(peer: PeerInfo): Voice {
@@ -44,6 +49,7 @@ function members(state: AppState): Member[] {
     voice: peerVoice(peer),
     owner: !!peer.is_owner,
     forceMuted: !!peer.force_muted,
+    away: !!peer.away,
   }));
   // You go last, next to the controls.
   return [
@@ -55,6 +61,7 @@ function members(state: AppState): Member[] {
       voice: state.localMuted ? 'mute' : state.localSpeaking ? 'talk' : 'quiet',
       owner: state.localIsOwner,
       forceMuted: state.localForceMuted,
+      away: false,
     },
   ];
 }
@@ -62,7 +69,7 @@ function members(state: AppState): Member[] {
 const VOICE_WORDS: Record<Voice, string> = { talk: 'talking', quiet: 'listening', mute: 'muted' };
 
 function describe(member: Member, pushToTalk: boolean): string {
-  const facts = [VOICE_WORDS[member.voice], member.owner ? 'runs the room' : ''].filter(Boolean).join(', ');
+  const facts = [member.away ? 'reconnecting' : VOICE_WORDS[member.voice], member.owner ? 'runs the room' : ''].filter(Boolean).join(', ');
   if (member.id !== SELF) return `${member.name}, ${facts}. Open volume and more`;
   const action = pushToTalk ? 'Hold to talk' : member.voice === 'mute' ? 'Unmute' : 'Mute';
   return `You, ${facts}. ${action}`;
@@ -83,7 +90,7 @@ export function createRoom(app: VoiceApp): Screen {
   const title = h('h1', { dir: 'auto' });
   const people = h('span');
   const time = h('time', { class: 'room-time', 'aria-label': 'Time in the room' });
-  const invite = h('button', { class: 'button', type: 'button' });
+  const invite = h('button', { class: 'button', type: 'button', 'aria-label': 'Invite', title: 'Invite' });
   const settings = h('button', { class: 'icon-button', type: 'button', 'aria-label': 'Settings', title: 'Settings', innerHTML: iconSvg('settings') });
   settings.onclick = () => openSettings(app);
   const bar = h('header', { class: 'room-bar' }, h('div', { class: 'room-title' }, title, h('p', {}, people, time)), invite, settings);
@@ -126,7 +133,8 @@ export function createRoom(app: VoiceApp): Screen {
     let text = '';
     let action: [string, () => void] | null = null;
     if (state.reconnecting) text = 'Connection lost. Getting you back in…';
-    else if (state.soundBlocked) [text, action] = ['Your browser is holding back the sound.', ['Turn on sound', () => app.unblockSound()]];
+    else if (state.soundBlocked) [text, action] = ['Your browser is holding back the sound.', ['Turn on sound', () => app.wakeAudio()]];
+    else if (state.mic === 'held') text = 'Your phone is using the microphone for something else. You’re back on when it’s done.';
     else if (micProblems[state.mic]) [text, action] = [micProblems[state.mic]!, ['Try again', () => app.setMute(false)]];
     else if (weak) text = 'Your connection is weak, so voices may break up.';
     strip.hidden = !text;
@@ -139,6 +147,7 @@ export function createRoom(app: VoiceApp): Screen {
   }
 
   // ── People
+  const talk = createTalk(app);
   const mosaic = h('div', { class: 'mosaic' });
   const alone = h('div', { class: 'alone', hidden: true }, h('p', {}, 'You’re the only one here.'));
   const slots = new Map<string, { el: HTMLElement; panel: VoicePanel; voice: Voice; lingerUntil: number }>();
@@ -170,7 +179,7 @@ export function createRoom(app: VoiceApp): Screen {
   function addSlot(id: string): void {
     const panel = new VoicePanel();
     const el = h('div', { class: `slot${id === SELF ? ' slot-self' : ''}` }, panel.el);
-    if (id === SELF) wireTalk(panel.el);
+    if (id === SELF) talk.wire(panel.el);
     else panel.el.onclick = () => openPerson(app, id);
     mosaic.append(el);
     slots.set(id, { el, panel, voice: 'quiet', lingerUntil: 0 });
@@ -208,6 +217,7 @@ export function createRoom(app: VoiceApp): Screen {
         self: member.id === SELF,
         owner: member.owner,
         forceMuted: member.forceMuted,
+        away: member.away,
         label: describe(member, state.prefs.pushToTalk),
       });
     }
@@ -217,41 +227,11 @@ export function createRoom(app: VoiceApp): Screen {
     if (relayout) layout();
   }
 
-  // ── Hold or tap to talk, on your own panel and on the main button
-  function hold(active: boolean): void {
-    if (active && app.store.getState().localMuted) app.setMute(false);
-    app.setPttActive(active);
-  }
-  function wireTalk(el: HTMLElement): void {
-    const holding = () => app.store.getState().prefs.pushToTalk;
-    el.addEventListener('pointerdown', (e) => {
-      if (!holding() || e.button !== 0) return;
-      el.setPointerCapture?.(e.pointerId);
-      hold(true);
-    });
-    for (const end of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-      el.addEventListener(end, () => holding() && hold(false));
-    }
-    el.addEventListener('contextmenu', (e) => holding() && e.preventDefault());
-    el.addEventListener('keydown', (e) => {
-      if (!holding() || (e.key !== ' ' && e.key !== 'Enter')) return;
-      e.preventDefault();
-      if (!e.repeat) hold(true);
-    });
-    el.addEventListener('keyup', (e) => {
-      if (holding() && (e.key === ' ' || e.key === 'Enter')) hold(false);
-    });
-    el.addEventListener('click', () => {
-      if (!holding()) app.setMute(!app.store.getState().localMuted);
-    });
-  }
-
   // ── Controls
   const micIcon = h('span', { class: 'button-icon' });
   const micText = h('span');
   const mic = h('button', { class: 'dock-mic', type: 'button' }, micIcon, micText);
-  wireTalk(mic);
-  const mutedHint = h('p', { class: 'muted-hint', role: 'status', hidden: true }, 'You’re muted. Nobody can hear you.');
+  talk.wire(mic);
 
   const dockButton = (icon: IconName, label: string, shortcut?: string) =>
     h('button', {
@@ -308,19 +288,22 @@ export function createRoom(app: VoiceApp): Screen {
   leave.classList.add('dock-leave');
   leave.onclick = () => app.leave();
 
-  const dock = h('div', { class: 'dock', role: 'toolbar', 'aria-label': 'Call controls' }, mic, sound, react, chatButton, leave, tray, mutedHint);
+  const dock = h('div', { class: 'dock', role: 'toolbar', 'aria-label': 'Call controls' }, h('div', { class: 'dock-talk' }, mic, talk.lock), sound, react, chatButton, leave, tray, talk.hint);
 
   function updateDock(state: AppState): void {
     const { pushToTalk } = state.prefs;
     const silent = state.localMuted || state.mic === 'denied' || state.mic === 'missing';
     applyColor(mic, state.prefs.color);
     mic.dataset.voice = silent ? 'mute' : state.pttActive || state.localSpeaking ? 'talk' : 'quiet';
-    setIcon(micIcon, state.localForceMuted ? 'lock' : silent ? 'micOff' : 'mic');
-    const text = state.localForceMuted ? 'Muted by owner' : pushToTalk ? (state.pttActive ? 'Talking' : 'Hold to talk') : silent ? 'Muted' : 'Mic on';
+    setIcon(micIcon, state.localForceMuted || state.pttLocked ? 'lock' : silent ? 'micOff' : 'mic');
+    const holdText = state.pttLocked ? 'Tap to stop' : state.pttActive ? 'Talking' : 'Hold to talk';
+    const text = state.localForceMuted ? 'Muted by owner' : pushToTalk ? holdText : silent ? 'Muted' : 'Mic on';
     setText(micText, text);
     mic.title = pushToTalk ? 'Hold to talk (P)' : silent ? 'Unmute (M)' : 'Mute (M)';
-    mic.setAttribute('aria-label', pushToTalk ? 'Hold to talk' : silent ? 'Unmute' : 'Mute');
-    mutedHint.hidden = !state.talkingWhileMuted;
+    mic.setAttribute('aria-label', pushToTalk ? (state.pttLocked ? 'Stop talking' : 'Hold to talk') : silent ? 'Unmute' : 'Mute');
+    dock.classList.toggle('hold-to-talk', pushToTalk);
+    mic.classList.toggle('on-air', state.pttActive);
+    talk.update(state);
 
     setIcon(sound, state.deafened ? 'soundOff' : 'sound');
     sound.classList.toggle('on', state.deafened);
@@ -329,6 +312,12 @@ export function createRoom(app: VoiceApp): Screen {
   }
 
   const stage = h('div', { class: 'room-stage' }, h('div', { class: 'mosaic-wrap' }, mosaic, alone), chat.el);
+  // On a phone the chat lies over the room, so a tap beside it puts it away.
+  stage.addEventListener('click', (e) => {
+    if (!chat.isOpen || !sheetsInUse() || chat.el.contains(e.target as Node)) return;
+    e.stopPropagation();
+    chat.setOpen(false);
+  }, { capture: true });
   const el = h('main', { class: 'room' }, bar, strip, stage, dock);
 
   // ── Keyboard
@@ -336,7 +325,6 @@ export function createRoom(app: VoiceApp): Screen {
     const active = document.activeElement as HTMLElement | null;
     return !!active?.closest?.('input, textarea, select, [contenteditable]') || !!document.querySelector('dialog[open]');
   };
-  let keyHeld = false;
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || typing()) return;
     const state = app.store.getState();
@@ -352,29 +340,47 @@ export function createRoom(app: VoiceApp): Screen {
         chat.setOpen(!chat.isOpen);
         break;
       case 'p':
-        keyHeld = true;
-        if (!state.prefs.pushToTalk) {
-          app.setPrefs({ pushToTalk: true });
-          app.notify('Hold to talk is on. Change it in Settings.');
-        }
-        hold(true);
+        if (state.prefs.pushToTalk || state.localMuted) talk.press();
+        else app.notify('Your microphone is already on. To talk only while you hold a key, turn on Hold to talk in Settings.');
+        break;
+      case ' ':
+        // On a button, space presses that button.
+        if (document.activeElement && document.activeElement !== document.body) return;
+        e.preventDefault();
+        talk.press();
         break;
       case 'escape':
         setTray(false);
         break;
     }
   }, { signal });
-  const releaseKey = () => {
-    if (!keyHeld) return;
-    keyHeld = false;
-    hold(false);
-  };
-  document.addEventListener('keyup', (e) => e.key.toLowerCase() === 'p' && releaseKey(), { signal });
-  // Switching windows swallows the key-up, which used to leave you on the air.
-  window.addEventListener('blur', releaseKey, { signal });
+  document.addEventListener('keyup', (e) => {
+    if (e.key === ' ' || e.key.toLowerCase() === 'p') talk.release();
+  }, { signal });
+
+  // ── Going back
+  const stopCatching = catchBack(() => {
+    showRoomInAddress(app.store.getState().roomId);
+    if (closeTopDialog()) return;
+    if (!tray.hidden) setTray(false);
+    else if (chat.isOpen) chat.setOpen(false);
+    else askToLeave();
+  });
+  function askToLeave(): void {
+    const dialog = openDialog({ title: `Leave ${app.store.getState().roomId}?` });
+    const go = h('button', { class: 'button button-danger', type: 'button' }, 'Leave');
+    const stay = h('button', { class: 'button', type: 'button' }, 'Stay');
+    go.onclick = () => {
+      dialog.close();
+      app.leave();
+    };
+    stay.onclick = dialog.close;
+    dialog.body.append(h('div', { class: 'dialog-actions' }, stay, go));
+  }
 
   // ── Drawing
   const stopEvents = app.onEvent((event) => {
+    if (event.type === 'problem') return;
     const panel = slots.get(event.peerId)?.panel;
     if (event.type === 'reaction') {
       panel?.react(event.emoji);
@@ -389,6 +395,8 @@ export function createRoom(app: VoiceApp): Screen {
 
   let frame = requestAnimationFrame(function animate(now) {
     for (const [id, slot] of slots) slot.panel.fan.tick(app.voiceLevel(id), now);
+    // Proof under your thumb that you are being heard.
+    if (app.store.getState().pttActive) mic.style.setProperty('--level', app.voiceLevel(SELF).toFixed(2));
     frame = requestAnimationFrame(animate);
   });
   const clock = setInterval(tickClock, 1000);
@@ -425,6 +433,7 @@ export function createRoom(app: VoiceApp): Screen {
     refit: () => slots.forEach(({ panel }) => panel.refit()),
     destroy() {
       listeners.abort();
+      talk.destroy();
       stopEvents();
       cancelAnimationFrame(frame);
       clearInterval(clock);
@@ -432,6 +441,7 @@ export function createRoom(app: VoiceApp): Screen {
       resizes?.disconnect();
       slots.forEach(({ panel }) => panel.destroy());
       showRoomInAddress(null);
+      stopCatching(() => showRoomInAddress(null));
       document.title = 'Voxa';
     },
   };

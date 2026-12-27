@@ -1,15 +1,21 @@
 import { registerPlugin } from '@capacitor/core';
 
+export interface KeepAliveOptions {
+  room: string;
+  keepScreenOn: boolean;
+}
+
 interface VoiceCallKeepAlivePlugin {
-  start(): Promise<void>;
+  start(options: KeepAliveOptions): Promise<void>;
   stop(): Promise<void>;
 }
 
 const VoiceCallKeepAlive = registerPlugin<VoiceCallKeepAlivePlugin>('VoiceCallKeepAlive');
 
-export async function startKeepAlive(): Promise<void> {
+/** Tell Android a call is going on. Can be called again when something about it changes. */
+export async function startKeepAlive(options: KeepAliveOptions): Promise<void> {
   try {
-    await VoiceCallKeepAlive.start();
+    await VoiceCallKeepAlive.start(options);
   } catch (_) {
     // Not running in Capacitor (web browser) — no-op
   }

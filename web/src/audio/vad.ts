@@ -30,7 +30,11 @@ export class VADAnalyzer {
     this.options.thresholdDb = thresholdDb;
   }
 
-  analyze(): boolean {
+  /**
+   * `frames` is how many polls' worth of time has passed. Phones slow timers down
+   * to one a second in the background, and speech shouldn't lag along with them.
+   */
+  analyze(frames = 1): boolean {
     (this.analyzer.getByteTimeDomainData as (arr: Uint8Array) => void)(this.dataArray);
     const rms = this.computeRMS(this.dataArray);
     const rmsDb = 20 * Math.log10(Math.max(rms, 1e-10));
@@ -39,10 +43,10 @@ export class VADAnalyzer {
     const thresholdOff = this.options.thresholdDb;
 
     if (rmsDb > thresholdOn) {
-      this.loudFrames += 1;
+      this.loudFrames += frames;
       this.quietFrames = 0;
     } else if (rmsDb < thresholdOff) {
-      this.quietFrames += 1;
+      this.quietFrames += frames;
       this.loudFrames = 0;
     }
 

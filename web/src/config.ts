@@ -6,6 +6,7 @@ let isNative = false;
 try {
   isNative = Capacitor.isNativePlatform();
 } catch (_) {}
+export const isNativeApp = isNative;
 
 /** Native builds talk to a named deployment; the web build to whatever served it. */
 export const SERVER_BASE = isNative ? DEPLOYMENT : '';
@@ -35,5 +36,5 @@ export function invitedRoom(path = window.location.pathname): string | null {
 /** Keep the address bar on the room, so a reload or a copied address leads back to it. */
 export function showRoomInAddress(roomId: string | null): void {
   if (isNative) return;
-  window.history.replaceState(null, '', roomId ? `${ROOM_PATH}${encodeURIComponent(roomId)}` : '/');
+  window.history.replaceState(window.history.state, '', roomId ? `${ROOM_PATH}${encodeURIComponent(roomId)}` : '/');
 }

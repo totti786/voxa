@@ -9,6 +9,8 @@ export interface ServerConfig {
   turnUsername?: string;
   turnCredential?: string;
   allowedOrigins?: string[];
+  /** Sites that may open private rooms of their own, see docs/embedding.md. */
+  appOrigins: string[];
 }
 
 export interface IceServerConfig {
@@ -25,6 +27,10 @@ function parsePort(value: string, name: string, min = 1): number {
     throw new Error(`Invalid ${name}: ${value}`);
   }
   return port;
+}
+
+function parseList(value: string): string[] {
+  return value.split(',').map((entry) => entry.trim()).filter(Boolean);
 }
 
 function normalizeTurnUrls(turnServer: string): string[] {
@@ -50,9 +56,7 @@ export function loadConfig(): ServerConfig {
   const rtcMinPort = parsePort(process.env.RTC_MIN_PORT || '10000', 'RTC_MIN_PORT', 1024);
   const rtcMaxPort = parsePort(process.env.RTC_MAX_PORT || '10100', 'RTC_MAX_PORT', 1024);
 
-  const allowedOrigins = process.env.ALLOWED_ORIGINS
-    ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
-    : undefined;
+  const allowedOrigins = process.env.ALLOWED_ORIGINS ? parseList(process.env.ALLOWED_ORIGINS) : undefined;
 
   return {
     port,
@@ -65,6 +69,7 @@ export function loadConfig(): ServerConfig {
     turnUsername: process.env.TURN_USERNAME,
     turnCredential: process.env.TURN_CREDENTIAL,
     allowedOrigins,
+    appOrigins: parseList(process.env.APP_ORIGINS ?? ''),
   };
 }
 
