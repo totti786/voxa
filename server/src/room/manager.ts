@@ -12,11 +12,21 @@ export interface JoinExtras {
   sessionId?: string;
   color?: number;
   muted?: boolean;
+  /** Muted by the owner before they came back. */
+  forceMuted?: boolean;
   resumable?: boolean;
   audio?: boolean;
   user?: string;
   /** Holds the secret of a private room. */
   host?: boolean;
+}
+
+/** Why someone may not come in, if so. */
+export function refuseEntry(roomId: string, password: string | undefined, banKey: string): string | null {
+  const room = roomState.getRoom(roomId);
+  if (!room) return null;
+  if (roomState.isBanned(roomId, banKey)) return 'banned';
+  return room.password && room.password !== password ? 'wrong_password' : null;
 }
 
 export function joinRoom(
@@ -34,13 +44,8 @@ export function joinRoom(
     room = roomState.createRoom(roomId, undefined, undefined, banKey);
   }
 
-  if (roomState.isBanned(roomId, banKey)) {
-    return { success: false, error: 'banned' };
-  }
-
-  if (room.password && room.password !== password) {
-    return { success: false, error: 'wrong_password' };
-  }
+  const refusal = refuseEntry(roomId, password, banKey);
+  if (refusal) return { success: false, error: refusal };
 
   const peer: Peer = {
     id: peerId,
@@ -56,7 +61,7 @@ export function joinRoom(
     audio: extras.audio ?? true,
     user: extras.user,
   };
-  if (extras.user !== undefined && room.app?.muted.has(extras.user)) {
+  if (extras.forceMuted || (extras.user !== undefined && room.app?.muted.has(extras.user))) {
     peer.forceMuted = true;
     peer.muted = true;
   }

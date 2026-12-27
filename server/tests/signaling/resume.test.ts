@@ -37,7 +37,7 @@ describe('coming back after a dropped connection', () => {
     process.env.RTC_MIN_PORT = '25600';
     process.env.RTC_MAX_PORT = '25700';
     await createWorker();
-    wss = createSignalingServer({ port: PORT, holdMs: 1200, awayAfterMs: 120, heartbeatMs: 50, idleTimeoutMs: 900, idleCheckIntervalMs: 40 });
+    wss = createSignalingServer({ port: PORT, holdMs: 1200, awayAfterMs: 120, answerMs: 150, heartbeatMs: 50, idleTimeoutMs: 900, idleCheckIntervalMs: 40 });
   });
   afterAll(() => {
     for (const ws of wss.clients) ws.terminate();
@@ -169,5 +169,85 @@ describe('coming back after a dropped connection', () => {
     const { self_peer_id } = await frozen.next('joined');
     expect(await alice.next('peer_away')).toMatchObject({ peer_id: self_peer_id, away: true });
     expect((await (await resume('asleep', 'Bob')).next('resumed')).self_peer_id).toBe(self_peer_id);
+  });
+
+  describe('in a browser that was closed and opened again', () => {
+    const PHONE = 'one-and-the-same-phone';
+    let tabs = 0;
+    const open = (room: string, name: string, extra: Message = {}) => join(room, name, { client_id: PHONE, session_id: `a-tab-of-its-own-${++tabs}`, ...extra });
+    const names = (room: string) => roomState.getPeers(room).map((peer) => peer.displayName);
+    const gone = async (client: Client) => { client.ws.terminate(); await wait(40); };
+
+    it('gives the place to whoever comes back, under any name', async () => {
+      const friend = await join('again', 'Friend');
+      const sami = await open('again', 'Sami');
+      await gone(sami);
+      expect(names('again')).toEqual(['Friend', 'Sami']);
+      const omar = await open('again', 'Omar');
+      expect(names('again')).toEqual(['Friend', 'Omar']);
+      expect(omar.joined.peers.map((peer: Message) => peer.display_name)).toEqual(['Friend']);
+      expect(await friend.next('peer_left')).toMatchObject({ peer_id: sami.id });
+    });
+
+    it('lets them back into a full room', async () => {
+      roomState.createRoom('again-full', undefined, 2);
+      await join('again-full', 'Friend');
+      await gone(await open('again-full', 'Sami'));
+      await open('again-full', 'Omar');
+      expect(names('again-full')).toEqual(['Friend', 'Omar']);
+    });
+
+    it('leaves them in charge of the room, and the mutes as they were', async () => {
+      const sami = await open('again-owner', 'Sami');
+      const friend = await join('again-owner', 'Friend');
+      sami.send({ type: 'force_mute', peer_id: friend.id, muted: true });
+      await friend.next('peer_force_muted');
+      await gone(sami);
+      const omar = await open('again-owner', 'Omar');
+      expect(omar.joined.is_owner).toBe(true);
+      expect(await friend.next('ownership_changed')).toMatchObject({ peer_id: omar.id });
+      expect(friend.seen('ownership_changed')).toEqual([]);
+      expect(roomState.getPeer('again-owner', friend.id)!.forceMuted).toBe(true);
+    });
+
+    it('is no way around being muted by the owner', async () => {
+      const owner = await join('again-muted', 'Owner');
+      const sami = await open('again-muted', 'Sami');
+      owner.send({ type: 'force_mute', peer_id: sami.id, muted: true });
+      await sami.next('peer_force_muted');
+      await gone(sami);
+      const omar = await open('again-muted', 'Omar');
+      expect(omar.joined.force_muted).toBe(true);
+      expect(roomState.getPeer('again-muted', omar.id)).toMatchObject({ forceMuted: true, muted: true });
+    });
+
+    it('keeps both of two tabs that are really open', async () => {
+      await open('again-tabs', 'Sami');
+      await open('again-tabs', 'Omar');
+      await wait(300);
+      expect(names('again-tabs')).toEqual(['Sami', 'Omar']);
+    });
+
+    it('soon lets go of a connection that only looks open, with all that came with it', async () => {
+      const dead = await connect({ autoPong: false });
+      dead.send({ type: 'join', room: 'again-dead', display_name: 'Sami', client_id: PHONE, session_id: 'a-tab-with-no-network', resumable: true });
+      await dead.next('joined');
+      const friend = await join('again-dead', 'Friend');
+      const omar = await open('again-dead', 'Omar');
+      await wait(300);
+      expect(names('again-dead')).toEqual(['Friend', 'Omar']);
+      expect(roomState.getRoom('again-dead')!.ownerPeerId).toBe(omar.id);
+      expect(friend.seen('ownership_changed')).toMatchObject([{ peer_id: omar.id }]);
+    });
+
+    it('costs nobody their place when the password is wrong or the browser another one', async () => {
+      roomState.createRoom('again-locked', 'open sesame');
+      await gone(await open('again-locked', 'Sami', { password: 'open sesame' }));
+      const wrong = await connect();
+      wrong.send({ type: 'join', room: 'again-locked', display_name: 'Omar', client_id: PHONE, session_id: 'a-tab-with-a-typo-01', password: 'open' });
+      expect(await wrong.next('error')).toMatchObject({ message: 'wrong_password' });
+      await join('again-locked', 'Sami', { password: 'open sesame', client_id: 'somebody-elses-phone' });
+      expect(names('again-locked')).toEqual(['Sami', 'Sami']);
+    });
   });
 });

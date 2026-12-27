@@ -48,7 +48,7 @@ call, voices included. Options go in the address:
   minutes.
 - Shortcuts in a room: `M` mute, `D` sound, `P` or space hold to talk, `C` chat.
 - Hold to talk (Settings): hold the button, slide up to stay on, tap to stop. While muted, holding the button lets you say one thing.
-- Calls go on in the background, with the screen off and across network changes. The server holds a dropped person's place for 60 seconds, so others don't see them leave.
+- Calls go on in the background, with the screen off and across network changes. The server holds a dropped person's place for 60 seconds, so others don't see them leave. Someone who closes the browser and comes back gets that place too, whatever name they type.
 - Settings, colour and the volume of each person are remembered on the device.
 
 ## In other apps

@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { validateClientMessage, encodeServerMessage, PROTOCOL_VERSION } from './protocol.js';
 import type { Router } from 'mediasoup/types';
-import { joinRoom, leaveRoom, setMute, transferOwnership, kickPeer, forceMutePeer } from '../room/manager.js';
+import { joinRoom, refuseEntry, leaveRoom, setMute, transferOwnership, kickPeer, forceMutePeer } from '../room/manager.js';
 import { roomState } from '../room/state.js';
 import type { Peer, Room } from '../room/state.js';
 import { isPrivateId, privateRoomId, ticketFits } from '../room/access.js';
@@ -44,6 +44,8 @@ const reactionLimiter = new RateLimiter(12, 10_000);
 let holdMs = 60_000;
 /** Most drops are over within this time, so nobody needs to hear about them. */
 let awayAfterMs = 4_000;
+/** A page that is still open answers well within this time, even on a phone in a pocket. */
+let answerMs = 3_000;
 let siteOrigins: string[] = [];
 let appOrigins: string[] = [];
 
@@ -57,9 +59,11 @@ export function createSignalingServer(options: {
   heartbeatMs?: number;
   holdMs?: number;
   awayAfterMs?: number;
+  answerMs?: number;
 }): WebSocketServer {
   holdMs = options.holdMs ?? holdMs;
   awayAfterMs = options.awayAfterMs ?? awayAfterMs;
+  answerMs = options.answerMs ?? answerMs;
   siteOrigins = options.allowedOrigins ?? [];
   appOrigins = options.appOrigins ?? [];
   const wss = new WebSocketServer({ ...options, maxPayload: 65536 });
@@ -189,13 +193,19 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
         send(ws, { type: 'error', message: refusal ?? 'app_refused' });
         return;
       }
-      if (msg.session_id) dropGhost(msg.room, msg.session_id);
+      const previousOwner = msg.access ? null : roomState.getRoom(msg.room)?.ownerPeerId;
+      const denied = refuseEntry(msg.room, msg.password, msg.client_id);
+      if (denied) {
+        send(ws, { type: 'error', message: denied });
+        return;
+      }
+      const forceMuted = clearPlacesOf(msg);
       if (msg.access) replaceUser(msg.room, msg.access.user);
-      const previousOwner = roomState.getRoom(msg.room)?.ownerPeerId ?? null;
       const result = joinRoom(msg.room, ctx.peerId, msg.display_name, ctx.peerId, msg.password, msg.client_id, {
         sessionId: msg.session_id,
         color: msg.color,
         muted: msg.muted,
+        forceMuted,
         resumable: msg.resumable && !!msg.session_id,
         audio: msg.audio,
         user: msg.access?.user,
@@ -233,6 +243,7 @@ async function handleMessage(ws: WebSocket, msg: ReturnType<typeof validateClien
       if (previousOwner && previousOwner !== ctx.peerId && room?.ownerPeerId === ctx.peerId) {
         broadcast(msg.room, { type: 'ownership_changed', peer_id: ctx.peerId }, ctx.peerId);
       }
+      if (!msg.access) questionOtherTabs(msg.room, peer);
       break;
     }
     case 'resume': {
@@ -543,7 +554,7 @@ function sendAway(roomId: string, peerId: string, reason: 'kicked_by_owner' | 'r
       if (target.ws.readyState === WebSocket.OPEN) target.ws.close(1008, 'kicked');
     }, 2000);
   }
-  handlePeerLeave(roomId, peerId, reason === 'replaced' ? undefined : 'kicked');
+  handlePeerLeave(roomId, peerId, reason === 'replaced' ? {} : { reason: 'kicked' });
 }
 
 async function muteForAll(roomId: string, peerId: string, muted: boolean): Promise<void> {
@@ -619,14 +630,47 @@ function closeAudio(roomId: string, peer: Peer): void {
   }
 }
 
-/** A dropped connection can linger until its timeout; the same page coming back replaces it. */
-function dropGhost(roomId: string, sessionId: string): void {
-  const ghost = roomState.findPeerBySession(roomId, sessionId);
-  if (!ghost) return;
-  const ghostCtx = findClientByPeerId(ghost.id);
-  if (ghostCtx) ghostCtx.roomId = null;
-  handlePeerLeave(roomId, ghost.id);
-  ghostCtx?.ws.close(1000, 'replaced');
+/**
+ * Free the places left behind by whoever is joining: by the same page, or by the same
+ * browser since it was closed, whatever name they had. Running the room falls to the
+ * next to join, so to them. Returns whether the owner had muted them.
+ */
+function clearPlacesOf({ room, client_id, session_id, access }: JoinMessage): boolean {
+  let forceMuted = false;
+  for (const peer of roomState.getPeers(room)) {
+    const connection = findClientByPeerId(peer.id);
+    const samePage = !!session_id && peer.sessionId === session_id;
+    // Another tab of theirs may really be open. In an app's room, the app says who is who.
+    const sameBrowser = !access && peer.banKey === client_id && !connection;
+    if (!samePage && !sameBrowser) continue;
+    if (!access && peer.forceMuted) forceMuted = true;
+    if (connection) connection.roomId = null;
+    handlePeerLeave(room, peer.id, { comingBack: true });
+    connection?.ws.close(1000, 'replaced');
+  }
+  return forceMuted;
+}
+
+/** A closed browser's connection can look open for minutes. See if anyone is there. */
+function questionOtherTabs(roomId: string, newcomer: Peer): void {
+  const others = roomState.getPeers(roomId).filter((peer) => peer !== newcomer && peer.banKey === newcomer.banKey);
+  const asked = Date.now();
+  for (const peer of others) {
+    findClientByPeerId(peer.id)?.ws.ping();
+    setTimeout(() => {
+      if (roomState.getPeer(roomId, peer.id) !== peer || roomState.getPeer(roomId, newcomer.id) !== newcomer) return;
+      const connection = findClientByPeerId(peer.id);
+      if (connection && connection.lastActivityAt >= asked) return;
+      const owned = roomState.getRoom(roomId)?.ownerPeerId === peer.id;
+      if (peer.forceMuted) void muteForAll(roomId, newcomer.id, true);
+      if (connection) connection.roomId = null;
+      handlePeerLeave(roomId, peer.id, { comingBack: true });
+      connection?.ws.terminate();
+      if (!owned) return;
+      transferOwnership(roomId, newcomer.id);
+      broadcast(roomId, { type: 'ownership_changed', peer_id: newcomer.id });
+    }, answerMs).unref();
+  }
 }
 
 /** Keep someone in the room, audio included, while their page finds its way back. */
@@ -664,7 +708,7 @@ function takePlace(ctx: ClientContext, roomId: string, peer: Peer): void {
   }
 }
 
-function handlePeerLeave(roomId: string, peerId: string, reason?: 'kicked'): void {
+function handlePeerLeave(roomId: string, peerId: string, { reason, comingBack }: { reason?: 'kicked'; comingBack?: boolean } = {}): void {
   chatLimiter.forget(peerId);
   reactionLimiter.forget(peerId);
   const peer = roomState.getPeer(roomId, peerId);
@@ -683,7 +727,7 @@ function handlePeerLeave(roomId: string, peerId: string, reason?: 'kicked'): voi
 
   // The host of a private room comes back to it; until then nobody runs it.
   if (wasOwner) {
-    const nextOwner = room?.app ? undefined : roomState.getLongestTenurePeer(roomId);
+    const nextOwner = room?.app || comingBack ? undefined : roomState.getLongestTenurePeer(roomId);
     if (nextOwner) {
       for (const liftedId of roomState.clearForceMutedFlags(roomId)) {
         void roomState.getPeer(roomId, liftedId)?.producer?.resume();
