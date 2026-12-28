@@ -89,8 +89,13 @@ base64url of HMAC-SHA256 with the secret as key and the user as text.
 
 `Voxa.connect(options)` returns right away. Options: `user`, `name`, and either
 `secret` or `room` and `ticket`. Optional: `title`, what the lock screen calls
-the call (your page's title otherwise), and `hostChat`, see Chat. Chrome on
-Android shows the call there only to people listening without a microphone.
+the call (your page's title otherwise), and `hostChat`, see Chat. Phones list the
+call there as long as it lasts, because that is what keeps it going while the
+page is out of sight. Computers don't list it.
+
+On Android, browsers lose the microphone as soon as the page is out of sight.
+People still hear the others, `mic` becomes `held`, and it comes back with the
+page.
 
 | Call | What it does |
 |---|---|
@@ -114,7 +119,7 @@ Android shows the call there only to people listening without a microphone.
 | `error` | Why it is closed, below. `null` after `leave()` |
 | `host` | Whether I am the host |
 | `inVoice` | Whether I am among the voices |
-| `mic` | `off`, `starting`, `live`, or why it isn't: `denied` (they said no), `missing`, `failed`, `held` (a phone call has it), `lost` (unplugged) |
+| `mic` | `off`, `starting`, `live`, or why it isn't: `denied` (they said no), `missing`, `failed`, `held` (a phone call has it, or the phone took it because the page is out of sight), `lost` (unplugged) |
 | `muted`, `mutedByHost` | `mutedByHost` can only be lifted by the host. Afterwards they are still `muted` until they unmute themselves |
 | `deafened` | |
 | `soundBlocked` | The browser wants another tap before it plays sound. Any tap on the page will do; say so |

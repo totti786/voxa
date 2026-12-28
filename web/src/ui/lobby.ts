@@ -1,10 +1,12 @@
 import type { VoiceApp, AppState, JoinError } from '../app.js';
 import type { RoomSummary } from '../types.js';
 import { invitedRoom, showRoomInAddress } from '../config.js';
+import { MAX_ROOM_NAME, hiddenRoomId, isHiddenRoom, roomName } from '../hidden.js';
 import { openDialog } from './dialog.js';
 import type { Dialog } from './dialog.js';
 import { h, motionAllowed, setText } from './dom.js';
 import { VoiceFan } from './fan.js';
+import { toggle } from './fields.js';
 import { iconSvg, setIcon } from './icons.js';
 import { applyColor, PALETTE, personColor } from './palette.js';
 import { fitName } from './panel.js';
@@ -132,7 +134,7 @@ export function createLobby(app: VoiceApp): Screen {
       app.join(roomId, input.value);
     };
     const dialog = openDialog({
-      title: roomId,
+      title: roomName(roomId),
       onClose: () => {
         passwordDialog = null;
         if (app.store.getState().phase === 'joining') app.leave();
@@ -157,7 +159,7 @@ export function createLobby(app: VoiceApp): Screen {
   function openNewRoom(): void {
     if (needsName()) return;
     let size = MAX_ROOM_SIZE;
-    const name = h('input', { maxLength: 64, placeholder: 'Movie night', dir: 'auto', autocomplete: 'off' });
+    const name = h('input', { maxLength: MAX_ROOM_NAME, placeholder: 'Movie night', dir: 'auto', autocomplete: 'off' });
     const password = h('input', { type: 'password', autocomplete: 'new-password', maxLength: 128, placeholder: 'Leave empty for an open room' });
     const count = h('output', {}, String(size));
     const step = (icon: 'minus' | 'plus', by: number, label: string) => {
@@ -173,6 +175,13 @@ export function createLobby(app: VoiceApp): Screen {
     const fewer = step('minus', -1, 'Fewer people');
     const more = step('plus', 1, 'More people');
     more.disabled = true;
+    let hidden = false;
+    const hide = toggle({
+      label: 'Hidden room',
+      hint: 'Not in the list. People get in with its link.',
+      value: hidden,
+      onChange: (on) => (hidden = on),
+    });
     const problem = h('p', { class: 'field-error', role: 'alert' });
     const submit = h('button', { class: 'button button-strong', type: 'submit' }, 'Make room and join');
     const form = h(
@@ -181,19 +190,21 @@ export function createLobby(app: VoiceApp): Screen {
       h('label', {}, h('span', {}, 'Name'), name),
       h('label', {}, h('span', {}, 'Password'), password),
       h('div', { class: 'stepper', role: 'group', 'aria-label': 'People allowed in the room' }, h('span', {}, 'People allowed'), fewer, count, more),
+      hide,
       problem,
       submit
     );
     form.onsubmit = async (e) => {
       e.preventDefault();
-      const roomId = name.value.trim();
-      if (!roomId) {
+      const wanted = name.value.trim();
+      if (!wanted) {
         problem.textContent = 'Give the room a name first.';
         name.focus();
         return;
       }
       problem.textContent = '';
       submit.disabled = true;
+      const roomId = hidden ? hiddenRoomId(wanted) : wanted;
       const error = await app.createRoom(roomId, password.value, size);
       submit.disabled = false;
       if (error) {
@@ -212,19 +223,28 @@ export function createLobby(app: VoiceApp): Screen {
 
   function createRow(first: RoomSummary) {
     let room = first;
+    const label = roomName(room.id);
+    const hidden = isHiddenRoom(room.id);
     const flag = h('span', { class: 'room-flag', 'aria-hidden': 'true' });
-    const name = h('span', { class: 'room-name', dir: 'auto' }, room.id);
+    const name = h('span', { class: 'room-name', dir: 'auto' }, label);
     const meta = h('span', { class: 'room-meta' });
     const lock = h('span', { class: 'room-lock', title: 'Needs a password', innerHTML: iconSvg('lock', 20) });
-    const join = h('button', { class: 'room-join', type: 'button' }, flag, name, lock, meta);
+    const unseen = h('span', { class: 'room-lock', title: 'Hidden, only people with the link can find it', hidden: !hidden, innerHTML: iconSvg('hidden', 20) });
+    const join = h('button', { class: 'room-join', type: 'button' }, flag, name, unseen, lock, meta);
     join.onclick = () => enter(room);
-    const remove = h('button', { class: 'room-remove icon-button', type: 'button', 'aria-label': `Remove ${room.id}`, title: 'Remove room', innerHTML: iconSvg('trash', 20) });
+    const remove = h('button', { class: 'room-remove icon-button', type: 'button', 'aria-label': `Remove ${label}`, title: 'Remove room', innerHTML: iconSvg('trash', 20) });
     const el = h('li', { class: 'room-row' }, join, remove);
 
+    // Someone else's hidden room is only ours to take off our own list.
+    const forgets = () => hidden && !app.madeRoom(room.id);
     remove.onclick = () => {
+      if (forgets()) {
+        app.forgetRoom(room.id);
+        return;
+      }
       const yes = h('button', { class: 'button button-danger', type: 'button' }, 'Remove');
       const no = h('button', { class: 'button', type: 'button' }, 'Cancel');
-      const ask = h('div', { class: 'room-confirm' }, h('span', { dir: 'auto' }, `Remove ${room.id}?`), no, yes);
+      const ask = h('div', { class: 'room-confirm' }, h('span', { dir: 'auto' }, `Remove ${label}?`), no, yes);
       const back = () => {
         ask.replaceWith(join, remove);
         remove.focus();
@@ -262,8 +282,14 @@ export function createLobby(app: VoiceApp): Screen {
       lock.hidden = !room.hasPassword;
       setText(meta, busy ? 'Joining…' : room.id === invited && room.peerCount === 0 ? 'You’re invited' : peopleText(room));
       join.disabled = state.phase === 'joining';
-      join.setAttribute('aria-label', `Join ${room.id}, ${peopleText(room).toLowerCase()}${room.hasPassword ? ', needs a password' : ''}`);
-      remove.hidden = room.peerCount > 0 || !(room.unclaimed || app.madeRoom(room.id));
+      join.setAttribute('aria-label', `Join ${label}, ${hidden ? 'hidden, ' : ''}${peopleText(room).toLowerCase()}${room.hasPassword ? ', needs a password' : ''}`);
+      if (forgets()) {
+        remove.hidden = !state.prefs.hiddenRooms.includes(room.id);
+        remove.title = 'Take off my list';
+        remove.setAttribute('aria-label', `Take ${label} off my list`);
+      } else {
+        remove.hidden = room.peerCount > 0 || !(room.unclaimed || app.madeRoom(room.id));
+      }
     };
     return { el, update };
   }

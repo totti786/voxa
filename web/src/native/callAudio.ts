@@ -44,65 +44,49 @@ function silence(): Blob {
 }
 
 /**
- * Chrome on Android, and the browsers built on it, keep a page running for as long
- * as it has the microphone. The quiet player adds nothing there but a music player
- * on the lock screen.
+ * A phone or a tablet. Asking for a page's desktop version hides that in the
+ * browser's name, but not that a finger is what points.
  */
-function microphoneKeepsPageAwake(): boolean {
-  return /Android.*Chrome\//.test(globalThis.navigator?.userAgent ?? '');
+export function onPhone(): boolean {
+  const { userAgent = '' } = globalThis.navigator ?? {};
+  return /Android|iPhone|iPad|iPod/.test(userAgent) || !!globalThis.matchMedia?.('(pointer: coarse)').matches;
 }
 
-/** The quiet player that keeps the page counted as playing, where a call needs one. */
+/**
+ * The quiet player that keeps a call going on a phone once its browser is out of
+ * sight: Android stops a browser that isn't playing anything, along with every
+ * voice in the call. It is also what puts the card on the lock screen. A computer
+ * lets a page with a call carry on by itself, so there it would only be a music
+ * player that plays nothing.
+ */
 export class CallPresence {
   private player: HTMLAudioElement | null = null;
   private url: string | null = null;
-  private withoutMicrophone = false;
 
   /** Call this from a tap: browsers only start players then. */
   start(): void {
-    if (this.player) return;
+    if (this.player || !onPhone()) return;
     const player = document.createElement('audio');
     this.url = URL.createObjectURL?.(silence()) ?? null;
     if (this.url) player.src = this.url;
     player.loop = true;
     player.setAttribute('playsinline', 'true');
     this.player = player;
-    // Loading it during the tap lets it start later, if the microphone is refused.
-    if (this.needed) this.wake();
-    else player.load();
-  }
-
-  /** The microphone has opened, or there is none to be had. */
-  setMicrophone(open: boolean): void {
-    this.withoutMicrophone = !open;
-    if (this.needed) this.wake();
-    else this.rest();
+    this.wake();
   }
 
   wake(): void {
-    if (!this.player?.paused || !this.needed) return;
-    if (this.url && !this.player.hasAttribute('src')) this.player.src = this.url;
-    void this.player.play()?.catch(() => {});
+    if (this.player?.paused) void this.player.play()?.catch(() => {});
   }
 
   stop(): void {
-    this.rest();
+    this.player?.pause();
+    this.player?.removeAttribute('src');
+    // Without this the lock screen keeps a paused player.
+    this.player?.load();
     if (this.url) URL.revokeObjectURL(this.url);
     this.player = null;
     this.url = null;
-    this.withoutMicrophone = false;
-  }
-
-  private get needed(): boolean {
-    return this.withoutMicrophone || !microphoneKeepsPageAwake();
-  }
-
-  /** Pausing alone would leave a paused player on the lock screen. */
-  private rest(): void {
-    if (!this.player?.hasAttribute('src')) return;
-    this.player.pause();
-    this.player.removeAttribute('src');
-    this.player.load();
   }
 }
 
@@ -112,7 +96,7 @@ export interface LockScreenControls {
 }
 
 export function showOnLockScreen(controls: LockScreenControls): void {
-  if (!('mediaSession' in navigator)) return;
+  if (!('mediaSession' in navigator) || !onPhone()) return;
   // The one button every phone shows there is play or pause: use it for the microphone.
   setAction('play', () => controls.setTalking(true));
   setAction('pause', () => controls.setTalking(false));
@@ -128,7 +112,7 @@ export interface LockScreenLook {
 }
 
 export function updateLockScreen(roomId: string, micOn: boolean, people: number, look?: LockScreenLook): void {
-  if (!('mediaSession' in navigator)) return;
+  if (!('mediaSession' in navigator) || !onPhone()) return;
   const session = navigator.mediaSession as MediaSession & { setMicrophoneActive?(active: boolean): void };
   if (typeof MediaMetadata !== 'undefined') {
     session.metadata = new MediaMetadata({

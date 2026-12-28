@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import type { PeerInfo } from '../types.js';
+import { isHiddenId } from './access.js';
 import type { WebRtcTransport, Producer, Consumer, RtpCapabilities } from 'mediasoup/types';
 
 export interface Peer {
@@ -310,14 +311,23 @@ class RoomState {
   }
 
   getRooms(): RoomSummary[] {
-    return Array.from(this.rooms.values()).filter((room) => !room.app).map((room) => ({
+    return Array.from(this.rooms.values()).filter((room) => !room.app && !isHiddenId(room.id)).map((room) => this.summary(room));
+  }
+
+  /** Hidden rooms, for someone who already has their ids. */
+  findHiddenRooms(ids: string[]): RoomSummary[] {
+    return ids.filter(isHiddenId).flatMap((id) => this.rooms.get(id) ?? []).map((room) => this.summary(room));
+  }
+
+  private summary(room: Room): RoomSummary {
+    return {
       id: room.id,
       peerCount: room.peers.size,
       hasPassword: !!room.password,
       maxUsers: room.maxUsers,
       colors: Array.from(room.peers.values(), (peer) => peer.color ?? 0),
       unclaimed: !room.creatorId && !room.password,
-    }));
+    };
   }
 
   setOwner(roomId: string, peerId: string): boolean {

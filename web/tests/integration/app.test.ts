@@ -262,6 +262,33 @@ describe('during a call', () => {
     expect(socket.last('mute')).toMatchObject({ muted: false });
   });
 
+  it('shows others you are silent when the phone cuts the microphone off, and tells you once you are back', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 10; K) Chrome/159.0.0.0 Mobile');
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    createApp();
+    mount();
+    const socket = await enterRoom();
+    const watch = vi.spyOn(app.microphone, 'watchForCutOff').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(watch).not.toHaveBeenCalled();
+
+    hidden.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(watch).toHaveBeenCalled();
+    const cutOff = vi.spyOn(app.microphone, 'cutOff', 'get').mockReturnValue(true);
+    app.microphone.onInterrupted!(true);
+    expect(state().mic).toBe('held');
+    expect(document.body.textContent).not.toContain('for something else');
+    expect(socket.last('mute')).toMatchObject({ muted: true });
+
+    hidden.mockReturnValue(false);
+    void app.handleForegroundResume();
+    expect(state().notice?.text).toMatch(/turned your microphone off/);
+    cutOff.mockReturnValue(false);
+    app.microphone.onInterrupted!(false);
+    expect(socket.last('mute')).toMatchObject({ muted: false });
+  });
+
   it('goes back into the call after the phone threw the page away, but not after leaving', async () => {
     createApp();
     const first = await enterRoom();
@@ -493,6 +520,49 @@ describe('lobby screen', () => {
     await socket.receive({ type: 'welcome', version: 1 }, { type: 'error', message: 'wrong_password' });
     expect($('dialog .field-error').textContent).toMatch(/not right/);
     expect($('dialog input')).toBe(input);
+  });
+
+  it('makes a hidden room under an id nobody can guess, and shows only its name', async () => {
+    createApp();
+    mount();
+    $('.rooms-head button').click();
+    $<HTMLInputElement>('dialog input').value = 'Quiet corner';
+    $<HTMLInputElement>('dialog input[role="switch"]').click();
+    $('dialog form').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    const id = state().roomId!;
+    expect(id).toMatch(/^Quiet corner~[a-z2-7]{12}$/);
+
+    const socket = FakeSocket.current;
+    socket.open();
+    await socket.receive({ type: 'welcome', version: 1 }, { type: 'joined', peers: [], self_peer_id: 'me', is_owner: true });
+    expect($('.room h1').textContent).toBe('Quiet corner');
+    expect($('.room-title').textContent).toContain('hidden room');
+    expect(document.title).not.toContain('~');
+    expect(decodeURIComponent(window.location.pathname)).toBe(`/r/${id}`);
+    expect(state().prefs.hiddenRooms).toEqual([id]);
+  });
+
+  it('keeps hidden rooms you have been in on your own list, until you take them off', async () => {
+    const id = 'Quiet corner~abcdefgh2345';
+    const asked: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/find')) asked.push(JSON.parse(init!.body as string));
+      return { ok: true, json: async () => (url.endsWith('/find') ? [{ id, peerCount: 1, hasPassword: false, maxUsers: 10, colors: [4] }] : rooms) };
+    }));
+    createApp();
+    app.setPrefs({ hiddenRooms: [id] });
+    mount();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asked[0]).toEqual({ ids: [id] });
+    expect(row('Quiet corner').textContent).toContain('1 person');
+    expect(document.body.textContent).not.toContain('~');
+
+    byLabel('Take Quiet corner off my list').click();
+    expect(row('Quiet corner')).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(row('Quiet corner')).toBeUndefined();
+    expect(asked).toHaveLength(1);
   });
 
   it('leads straight to the room named in an invite', async () => {

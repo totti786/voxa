@@ -51,7 +51,7 @@ export function toggle(options: { label: string; hint?: string; value: boolean; 
 
 let groupId = 0;
 
-/** A few choices side by side, one of them on. */
+/** A few choices side by side under their label, one of them on. */
 export function segmented<T extends string>(options: {
   label: string;
   choices: Array<{ value: T; label: string }>;
@@ -59,7 +59,7 @@ export function segmented<T extends string>(options: {
   onChange: (value: T) => void;
 }): HTMLElement {
   const name = `choice-${++groupId}`;
-  return h(
+  const choices = h(
     'div',
     { class: 'segmented', role: 'radiogroup', 'aria-label': options.label },
     ...options.choices.map((choice) => {
@@ -68,6 +68,7 @@ export function segmented<T extends string>(options: {
       return h('label', {}, input, h('span', {}, choice.label));
     })
   );
+  return h('div', { class: 'choice' }, h('span', { class: 'choice-label', 'aria-hidden': 'true' }, options.label), choices);
 }
 
 export function select(options: {

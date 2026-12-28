@@ -120,8 +120,8 @@ describe('opening the microphone', () => {
 describe('the quiet player that keeps a call going', () => {
   const CHROME_ON_ANDROID = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36';
   const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1';
+  const COMPUTER = 'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0';
   const playing = new Set<HTMLMediaElement>();
-  const heldInTap = vi.fn();
 
   const joinOn = async (userAgent: string) => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent);
@@ -137,49 +137,39 @@ describe('the quiet player that keeps a call going', () => {
 
   beforeEach(() => {
     playing.clear();
-    heldInTap.mockClear();
     vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:quiet', revokeObjectURL: () => {} }));
     vi.spyOn(HTMLMediaElement.prototype, 'paused', 'get').mockImplementation(function (this: HTMLMediaElement) { return !playing.has(this); });
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(async function (this: HTMLMediaElement) { if (this.hasAttribute('src')) playing.add(this); });
     vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(function (this: HTMLMediaElement) { playing.delete(this); });
-    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(function (this: HTMLMediaElement) { if (this.hasAttribute('src')) heldInTap(); });
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
   });
 
-  it('stays off in Chrome on Android, which keeps a call with a microphone going itself', async () => {
-    await joinOn(CHROME_ON_ANDROID);
-    expect(playing.size).toBe(0);
+  it('plays from the first tap on a phone, and ends with the call', async () => {
+    for (const phone of [CHROME_ON_ANDROID, IPHONE]) {
+      await joinOn(phone);
+      expect(playing.size).toBe(1);
+      await answer('open');
+      app.setMute(true);
+      expect(playing.size).toBe(1);
+      app.leave();
+      expect(playing.size).toBe(0);
+    }
+  });
+
+  it('goes by the finger when a phone asks for the desktop page', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }));
+    await joinOn(COMPUTER);
+    expect(playing.size).toBe(1);
+  });
+
+  it('stays off on a computer, whose media controls would list it, and shows nothing there', async () => {
+    const mediaSession = { metadata: null, playbackState: 'none', setActionHandler: vi.fn() };
+    vi.stubGlobal('navigator', Object.assign(navigator, { mediaSession }));
+    await joinOn(COMPUTER);
     await answer('open');
-    app.setMute(true);
     app.wakeAudio();
     expect(playing.size).toBe(0);
-  });
-
-  it('plays there for someone who can only listen, until they allow the microphone', async () => {
-    await joinOn(CHROME_ON_ANDROID);
-    expect(heldInTap).toHaveBeenCalledTimes(1);
-    await answer('NotAllowedError');
-    expect(playing.size).toBe(1);
-    void app.startMicrophone();
-    await answer('open');
-    expect(playing.size).toBe(0);
-  });
-
-  it('takes over there when the microphone is lost during the call', async () => {
-    await joinOn(CHROME_ON_ANDROID);
-    const stream = await answer('open');
-    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
-    (stream.track.onended as unknown as () => void)();
-    await settle();
-    expect(app.store.getState().mic).toBe('lost');
-    expect(playing.size).toBe(1);
-  });
-
-  it('plays from the first tap everywhere else, and ends with the call', async () => {
-    await joinOn(IPHONE);
-    expect(playing.size).toBe(1);
-    await answer('open');
-    expect(playing.size).toBe(1);
-    app.leave();
-    expect(playing.size).toBe(0);
+    expect(mediaSession).toMatchObject({ metadata: null, playbackState: 'none' });
+    delete (navigator as unknown as Record<string, unknown>).mediaSession;
   });
 });

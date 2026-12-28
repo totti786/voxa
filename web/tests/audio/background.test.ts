@@ -20,7 +20,7 @@ class FakeTrack {
   }
 }
 
-const world = vi.hoisted(() => ({ raw: null as unknown, processed: null as unknown, context: null as unknown }));
+const world = vi.hoisted(() => ({ raw: null as unknown, processed: null as unknown, context: null as unknown, loudness: 0.01 }));
 const streamOf = (track: FakeTrack) => ({ getAudioTracks: () => [track] });
 
 vi.mock('../../src/audio/capture.js', async (original) => ({
@@ -32,7 +32,7 @@ vi.mock('../../src/audio/processing.js', () => ({
   createAudioGraph: () => ({
     context: world.context,
     outputStream: world.processed,
-    analyzer: { fftSize: 32, getByteTimeDomainData: () => {} },
+    analyzer: { fftSize: 32, getByteTimeDomainData: () => {}, getFloatTimeDomainData: (samples: Float32Array) => void samples.fill(world.loudness) },
   }),
   closeAudioGraph: () => {},
   setInputGain: () => {},
@@ -97,5 +97,29 @@ describe('the microphone while the screen is off', () => {
     expect(microphone.heldBack).toBe(true);
     raw.onunmute!();
     expect(interrupted.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it('counts as held back once it hands out nothing but zeros, until there is sound again', () => {
+    const reports = vi.fn();
+    microphone.onInterrupted = reports;
+    world.loudness = 0;
+    microphone.watchForCutOff(5000);
+    expect(reports).not.toHaveBeenCalled();
+    microphone.watchForCutOff(1000);
+    expect(reports).toHaveBeenLastCalledWith(true);
+    expect(microphone).toMatchObject({ cutOff: true, heldBack: true });
+
+    world.loudness = 0.00001;
+    microphone.watchForCutOff(50);
+    expect(reports).toHaveBeenLastCalledWith(false);
+    expect(microphone).toMatchObject({ cutOff: false, heldBack: false });
+  });
+
+  it('is not held back when you turned your own volume down to nothing', () => {
+    microphone.tune({ ...settings, gain: 0 });
+    world.loudness = 0;
+    for (let i = 0; i < 5; i++) microphone.watchForCutOff(1000);
+    expect(microphone.cutOff).toBe(false);
+    world.loudness = 0.01;
   });
 });

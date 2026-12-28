@@ -11,11 +11,12 @@ import { Store } from './state/store.js';
 import { DEFAULT_PREFS, loadPrefs, savePrefs } from './state/prefs.js';
 import type { Prefs } from './state/prefs.js';
 import { startKeepAlive, stopKeepAlive } from './native/keepalive.js';
-import { CallPresence, clearLockScreen, haptic, setAudioSession, showOnLockScreen, updateLockScreen } from './native/callAudio.js';
+import { CallPresence, clearLockScreen, haptic, onPhone, setAudioSession, showOnLockScreen, updateLockScreen } from './native/callAudio.js';
 import type { LockScreenLook } from './native/callAudio.js';
 import { forgetCall, markInCall, saveCall } from './state/session.js';
 import type { SavedCall } from './state/session.js';
-import { SERVER_BASE } from './config.js';
+import { SERVER_BASE, invitedRoom } from './config.js';
+import { isHiddenRoom, roomName } from './hidden.js';
 import { PALETTE_SIZE } from './ui/palette.js';
 import { createRoomError, joinErrorText, noticeForServerError, removeRoomError } from './messages.js';
 import type { Access, ChatEntry, ChatMessage, JoinedMessage, MessageEntry, PeerInfo, ResumedMessage, RoomSummary, ServerMessage } from './types.js';
@@ -98,7 +99,9 @@ const PTT_TAIL_MS = 280;
 const TALKING_LEVEL = 0.02;
 const MIC_BACK_MS = 700;
 const NOTICE_MS = 5000;
+export const LONG_NOTICE_MS = 9000;
 const MAX_MESSAGES = 300;
+const MAX_HIDDEN_ROOMS = 12;
 /** How long to keep asking for a private room whose host isn't there yet, or not yet back. */
 const ROOM_WAIT_MS = 60_000;
 const ROOM_RETRY_MS = 2000;
@@ -225,10 +228,38 @@ export class VoiceApp {
     try {
       const res = await fetch(`${SERVER_BASE}/api/rooms`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      this.store.setState({ rooms: (await res.json()) as RoomSummary[], roomsLoaded: true, roomsError: false });
+      const listed = (await res.json()) as RoomSummary[];
+      this.store.setState({ rooms: [...listed, ...(await this.fetchHiddenRooms())], roomsLoaded: true, roomsError: false });
     } catch {
       this.store.setState({ roomsLoaded: true, roomsError: true });
     }
+  }
+
+  /** The hidden rooms this device knows, whether or not the server still has them: joining opens them again. */
+  private async fetchHiddenRooms(): Promise<RoomSummary[]> {
+    const invited = invitedRoom();
+    const ids = [...new Set([...(invited && isHiddenRoom(invited) ? [invited] : []), ...this.state.prefs.hiddenRooms])];
+    if (ids.length === 0) return [];
+    const res = await fetch(`${SERVER_BASE}/api/rooms/find`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    });
+    const found = res.ok ? ((await res.json()) as RoomSummary[]) : [];
+    return ids
+      .filter((id) => id === invited || this.state.prefs.hiddenRooms.includes(id))
+      .map((id) => found.find((room) => room.id === id) ?? { id, peerCount: 0, hasPassword: false, maxUsers: 10, colors: [] });
+  }
+
+  /** Take a hidden room off this device's list. Its link keeps working. */
+  forgetRoom(roomId: string): void {
+    this.setPrefs({ hiddenRooms: this.state.prefs.hiddenRooms.filter((id) => id !== roomId) });
+    this.store.setState({ rooms: this.state.rooms.filter((room) => room.id !== roomId) });
+  }
+
+  private rememberHiddenRoom(roomId: string): void {
+    if (this.embedding || !isHiddenRoom(roomId)) return;
+    this.setPrefs({ hiddenRooms: [roomId, ...this.state.prefs.hiddenRooms.filter((id) => id !== roomId)].slice(0, MAX_HIDDEN_ROOMS) });
   }
 
   /** Keep the room list fresh, but only while someone is looking at it. */
@@ -254,9 +285,12 @@ export class VoiceApp {
   }
 
   async removeRoom(roomId: string): Promise<string | null> {
-    const error = await this.request('DELETE', `/api/rooms/${encodeURIComponent(roomId)}`, {}, removeRoomError);
-    if (!error) this.store.setState({ rooms: this.state.rooms.filter((room) => room.id !== roomId) });
-    return error;
+    // A hidden room that is already gone only has to leave this device's list.
+    const explain = (code: string) => (code === 'not_found' && isHiddenRoom(roomId) ? '' : removeRoomError(code));
+    const error = await this.request('DELETE', `/api/rooms/${encodeURIComponent(roomId)}`, {}, explain);
+    if (error) return error;
+    this.forgetRoom(roomId);
+    return null;
   }
 
   private async request(
@@ -354,7 +388,7 @@ export class VoiceApp {
     if (!this.isInLobby()) return;
     this.signaling.sessionId = call.sessionId ?? this.signaling.sessionId;
     this.join(call.roomId, call.password, call.muted);
-    if (!this.isInLobby()) this.notify(`Taking you back to ${call.roomId}.`);
+    if (!this.isInLobby()) this.notify(`Taking you back to ${roomName(call.roomId)}.`);
   }
 
   leave(): void {
@@ -407,7 +441,7 @@ export class VoiceApp {
     this.signaling.sayGoodbye();
     this.signaling.disconnect();
     this.endCall();
-    this.store.setState({ joinError: { roomId, code, text: joinErrorText(code, roomId) } });
+    this.store.setState({ joinError: { roomId, code, text: joinErrorText(code, roomName(roomId)) } });
   }
 
   private endCall(): void {
@@ -532,7 +566,6 @@ export class VoiceApp {
   /** Open the microphone: for a check in the lobby, or for the call itself. */
   async startMicrophone(): Promise<void> {
     if (this.microphone.active && this.state.mic === 'live') {
-      this.presence.setMicrophone(true);
       await this.media.setTrack(this.microphone.track);
       return;
     }
@@ -541,7 +574,6 @@ export class VoiceApp {
       // Left, stopped the check or started again in the meantime: not ours to finish.
       if (!(await this.microphone.start(this.state.prefs))) return;
       this.store.setState({ mic: 'live' });
-      this.presence.setMicrophone(true);
       // Android only lets a call run in the background once the microphone is allowed.
       this.syncKeepAlive();
       await this.media.setTrack(this.microphone.track);
@@ -549,7 +581,6 @@ export class VoiceApp {
     } catch (err) {
       console.warn('[AUDIO] Microphone unavailable:', err);
       this.store.setState({ mic: microphoneProblem(err) });
-      this.presence.setMicrophone(false);
       // Without a microphone you can still listen, and others should see you're silent.
       if (this.state.localMuted) return;
       this.setMuteState(true);
@@ -559,7 +590,7 @@ export class VoiceApp {
 
   private syncKeepAlive(): void {
     const { phase, roomId, prefs, mic } = this.state;
-    if (phase !== 'lobby' && roomId && mic === 'live') void startKeepAlive({ room: roomId, keepScreenOn: prefs.keepScreenOn });
+    if (phase !== 'lobby' && roomId && mic === 'live') void startKeepAlive({ room: roomName(roomId), keepScreenOn: prefs.keepScreenOn });
   }
 
   stopMicrophoneCheck(): void {
@@ -570,7 +601,6 @@ export class VoiceApp {
 
   private async recoverMicrophone(): Promise<void> {
     this.store.setState({ mic: 'lost', localSpeaking: false });
-    this.presence.setMicrophone(false);
     if (!this.state.inVoice) return;
     this.shareMute();
     // On a phone the system takes the microphone while Voxa is in the background;
@@ -593,6 +623,9 @@ export class VoiceApp {
     if (this.state.phase === 'lobby') return;
     this.signaling.probe();
     if (!this.state.inVoice) return;
+    if (this.microphone.cutOff && !this.state.localMuted) {
+      this.notify('Your phone turned your microphone off while you were in another app, so nobody heard you.', LONG_NOTICE_MS);
+    }
     void this.requestWakeLock();
     this.wakeAudio();
     // Coming back to the page is no reason to ask someone again who said no.
@@ -749,7 +782,7 @@ export class VoiceApp {
 
   private refreshLockScreen(): void {
     const { phase, roomId, inVoice, peers } = this.state;
-    if (phase === 'room' && roomId && inVoice) updateLockScreen(roomId, this.canSend, peers.length + 1, this.embedding?.look);
+    if (phase === 'room' && roomId && inVoice) updateLockScreen(roomName(roomId), this.canSend, peers.length + 1, this.embedding?.look);
   }
 
   private setSpeaking(speaking: boolean): void {
@@ -768,6 +801,7 @@ export class VoiceApp {
       return;
     }
     this.lastSpeechPoll = now;
+    if (onPhone() && (document.hidden || this.microphone.cutOff)) this.microphone.watchForCutOff(elapsed);
     const talking = this.microphone.detectSpeech(Math.max(1, Math.round(elapsed / SPEECH_POLL_MS)));
     if (this.canSend) this.setSpeaking(talking);
 
@@ -987,6 +1021,7 @@ export class VoiceApp {
 
     this.rememberCall();
     if (phase === 'room') return;
+    this.rememberHiddenRoom(roomId);
     if (!this.embedding) this.unmarkCall = markInCall();
     if (this.state.inVoice) this.beginVoice();
     this.cue('join');
@@ -1069,13 +1104,13 @@ export class VoiceApp {
     if (last) this.store.setState({ messages: messages.map((m) => (m === last ? { ...last, failed: true } : m)) });
   }
 
-  notify(text: string): void {
+  notify(text: string, ms = NOTICE_MS): void {
     const notice = { id: this.nextId++, text };
     this.store.setState({ notice });
     if (this.noticeTimer) clearTimeout(this.noticeTimer);
     this.noticeTimer = setTimeout(() => {
       if (this.state.notice?.id === notice.id) this.store.setState({ notice: null });
-    }, NOTICE_MS);
+    }, ms);
   }
 
   private cue(cue: Cue): void {

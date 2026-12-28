@@ -39,6 +39,24 @@ describe('rooms api', () => {
     expect(JSON.stringify(rooms)).not.toContain(CREATOR);
   });
 
+  it('never lists a hidden room, and finds it only for someone who has its id', async () => {
+    const id = 'quiet corner~abcdefgh2345';
+    expect((await send('POST', base, { roomId: id, client_id: CREATOR })).status).toBe(201);
+    joinRoom(id, 'hidden-p1', 'Alice', 'ws', undefined, CREATOR, { color: 2 });
+    expect(await (await fetch(base)).text()).not.toContain('quiet corner');
+
+    const find = async (ids: unknown) => (await send('POST', `${base}/find`, { ids })).json();
+    expect(await find([id, id, 'gone~abcdefgh2345'])).toEqual([expect.objectContaining({ id, peerCount: 1, colors: [2] })]);
+    expect(await find(['quiet corner', 'quiet corner~aaaaaaaaaaaa'])).toEqual([]);
+    expect(await find(['listed-room'])).toEqual([]);
+    for (const wrong of ['x', [1], Array(21).fill(id)]) expect((await send('POST', `${base}/find`, { ids: wrong })).status).toBe(400);
+  });
+
+  it('keeps a room hidden when its link opens it again after it was removed', () => {
+    joinRoom('back again~abcdefgh2345', 'p9', 'Alice', 'ws');
+    expect(roomState.getRooms().some((room) => room.id.startsWith('back again'))).toBe(false);
+  });
+
   it('lets only the creator remove a room, and only when it is empty', async () => {
     const url = `${base}/${encodeURIComponent('my room')}`;
     roomState.createRoom('my room', undefined, 10, CREATOR);

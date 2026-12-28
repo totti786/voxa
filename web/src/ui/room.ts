@@ -1,10 +1,13 @@
+import { LONG_NOTICE_MS } from '../app.js';
 import type { VoiceApp, AppState } from '../app.js';
 import type { PeerInfo } from '../types.js';
 import { roomLink, showRoomInAddress } from '../config.js';
+import { isHiddenRoom, roomName } from '../hidden.js';
 import { catchBack } from './back.js';
 import { createChat } from './chat.js';
 import { closeTopDialog, openDialog } from './dialog.js';
 import { h, motionAllowed, setText } from './dom.js';
+import { FloatingRoom, canFloat } from './float.js';
 import { iconSvg, setIcon } from './icons.js';
 import type { IconName } from './icons.js';
 import { layoutMosaic } from './mosaic.js';
@@ -93,7 +96,23 @@ export function createRoom(app: VoiceApp): Screen {
   const invite = h('button', { class: 'button', type: 'button', 'aria-label': 'Invite', title: 'Invite' });
   const settings = h('button', { class: 'icon-button', type: 'button', 'aria-label': 'Settings', title: 'Settings', innerHTML: iconSvg('settings') });
   settings.onclick = () => openSettings(app);
-  const bar = h('header', { class: 'room-bar' }, h('div', { class: 'room-title' }, title, h('p', {}, people, time)), invite, settings);
+  const float = h('button', { class: 'icon-button', type: 'button', 'aria-label': 'Keep talking in other apps', title: 'Keep talking in other apps', 'aria-pressed': 'false', innerHTML: iconSvg('float') });
+  const floating = canFloat() ? new FloatingRoom((open) => float.setAttribute('aria-pressed', String(open))) : null;
+  float.hidden = !floating;
+  float.onclick = async () => {
+    if (!floating) return;
+    if (floating.isOpen) {
+      floating.close();
+      return;
+    }
+    try {
+      await floating.open();
+      app.notify('While the small window is open and the screen is on, people hear you in other apps too.', LONG_NOTICE_MS);
+    } catch {
+      app.notify('Your browser won’t open the small window. Look for picture-in-picture in its settings.');
+    }
+  };
+  const bar = h('header', { class: 'room-bar' }, h('div', { class: 'room-title' }, title, h('p', {}, people, time)), invite, float, settings);
 
   const inviteLabel = (icon: IconName, text: string) => (invite.innerHTML = `${iconSvg(icon, 20)}<span>${text}</span>`);
   inviteLabel('link', 'Invite');
@@ -104,7 +123,7 @@ export function createRoom(app: VoiceApp): Screen {
     const isTouch = window.matchMedia?.('(pointer: coarse)').matches;
     try {
       if (isTouch && navigator.share) {
-        await navigator.share({ title: `Talk with me in ${roomId}`, url });
+        await navigator.share({ title: `Talk with me in ${roomName(roomId)}`, url });
         return;
       }
       await navigator.clipboard.writeText(url);
@@ -134,7 +153,8 @@ export function createRoom(app: VoiceApp): Screen {
     let action: [string, () => void] | null = null;
     if (state.reconnecting) text = 'Connection lost. Getting you back in…';
     else if (state.soundBlocked) [text, action] = ['Your browser is holding back the sound.', ['Turn on sound', () => app.wakeAudio()]];
-    else if (state.mic === 'held') text = 'Your phone is using the microphone for something else. You’re back on when it’s done.';
+    // Cut off by the phone, it is back within a moment of returning, and a notice says so then.
+    else if (state.mic === 'held' && !app.microphone.cutOff) text = 'Your phone is using the microphone for something else. You’re back on when it’s done.';
     else if (micProblems[state.mic]) [text, action] = [micProblems[state.mic]!, ['Try again', () => app.setMute(false)]];
     else if (weak) text = 'Your connection is weak, so voices may break up.';
     strip.hidden = !text;
@@ -149,7 +169,8 @@ export function createRoom(app: VoiceApp): Screen {
   // ── People
   const talk = createTalk(app);
   const mosaic = h('div', { class: 'mosaic' });
-  const alone = h('div', { class: 'alone', hidden: true }, h('p', {}, 'You’re the only one here.'));
+  const aloneText = h('p');
+  const alone = h('div', { class: 'alone', hidden: true }, aloneText);
   const slots = new Map<string, { el: HTMLElement; panel: VoicePanel; voice: Voice; lingerUntil: number }>();
   let order: string[] = [];
   let lingerTimer: ReturnType<typeof setTimeout> | null = null;
@@ -222,6 +243,7 @@ export function createRoom(app: VoiceApp): Screen {
       });
     }
     order = ids;
+    floating?.show(current);
     alone.hidden = ids.length > 1 || state.reconnecting;
     alone.dataset.voice = slots.get(SELF)?.voice ?? 'quiet';
     if (relayout) layout();
@@ -367,7 +389,7 @@ export function createRoom(app: VoiceApp): Screen {
     else askToLeave();
   });
   function askToLeave(): void {
-    const dialog = openDialog({ title: `Leave ${app.store.getState().roomId}?` });
+    const dialog = openDialog({ title: `Leave ${roomName(app.store.getState().roomId ?? '')}?` });
     const go = h('button', { class: 'button button-danger', type: 'button' }, 'Leave');
     const stay = h('button', { class: 'button', type: 'button' }, 'Stay');
     go.onclick = () => {
@@ -411,14 +433,16 @@ export function createRoom(app: VoiceApp): Screen {
   let shownRoom: string | null = null;
   function update(state: AppState): void {
     if (state.phase !== 'room') return; // Left, and the lobby is on its way in.
+    const hidden = isHiddenRoom(state.roomId ?? '');
     if (state.roomId !== shownRoom) {
       shownRoom = state.roomId;
-      setText(title, state.roomId ?? '');
+      setText(title, roomName(state.roomId ?? ''));
+      setText(aloneText, hidden ? 'You’re the only one here. People get in with the link.' : 'You’re the only one here.');
       showRoomInAddress(state.roomId);
     }
     const count = state.peers.length + 1;
-    setText(people, count === 1 ? '1 person' : `${count} people`);
-    document.title = `${state.roomId} (${count}) | Voxa`;
+    setText(people, `${count === 1 ? '1 person' : `${count} people`}${hidden ? ', hidden room' : ''}`);
+    document.title = `${roomName(state.roomId ?? '')} (${count}) | Voxa`;
     el.classList.toggle('reconnecting', state.reconnecting);
     updateStrip(state);
     updatePeople(state);
@@ -433,6 +457,7 @@ export function createRoom(app: VoiceApp): Screen {
     refit: () => slots.forEach(({ panel }) => panel.refit()),
     destroy() {
       listeners.abort();
+      floating?.close();
       talk.destroy();
       stopEvents();
       cancelAnimationFrame(frame);

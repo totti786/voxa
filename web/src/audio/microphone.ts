@@ -36,6 +36,7 @@ const SILENCE_DB = -100;
 /** Browsers report short gaps too; only a longer one means the system took the microphone. */
 const INTERRUPTED_AFTER_MS = 1200;
 const PROCESSING_WAIT_MS = 800;
+const CUT_OFF_AFTER_MS = 2000;
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -56,6 +57,10 @@ export class Microphone {
   private plain: MediaStreamTrack | null = null;
   private interruptedTimer: ReturnType<typeof setTimeout> | undefined;
   private interrupted = false;
+  private trackMuted = false;
+  private cutOffMs = 0;
+  private samples = new Float32Array(0);
+  private gain = 1;
 
   get active(): boolean {
     return this.stream?.getAudioTracks()[0]?.readyState === 'live';
@@ -110,11 +115,15 @@ export class Microphone {
       input.onended = () => { if (this.stream === stream) this.onLost?.(); };
       input.onmute = () => {
         clearTimeout(this.interruptedTimer);
-        this.interruptedTimer = setTimeout(() => this.setInterrupted(true), INTERRUPTED_AFTER_MS);
+        this.interruptedTimer = setTimeout(() => {
+          this.trackMuted = true;
+          this.reportInterruption();
+        }, INTERRUPTED_AFTER_MS);
       };
       input.onunmute = () => {
         clearTimeout(this.interruptedTimer);
-        this.setInterrupted(false);
+        this.trackMuted = false;
+        this.reportInterruption();
       };
     }
 
@@ -145,6 +154,7 @@ export class Microphone {
 
   /** Apply the settings that don't need the microphone to be reopened. */
   tune(settings: MicrophoneSettings): void {
+    this.gain = settings.gain;
     if (!this.graph) return;
     setInputGain(this.graph, settings.gain);
     this.vad?.setThreshold(settings.thresholdDb);
@@ -158,7 +168,27 @@ export class Microphone {
     if (context && context.state !== 'running' && context.state !== 'closed') await context.resume();
   }
 
-  private setInterrupted(interrupted: boolean): void {
+  /** The phone has taken the microphone away without saying so. */
+  get cutOff(): boolean {
+    return this.cutOffMs >= CUT_OFF_AFTER_MS;
+  }
+
+  /**
+   * Android gives a browser the microphone only while it is on screen. It doesn't
+   * tell the page when it takes it away: the track stays live and carries zeros,
+   * which no real microphone does. To be asked regularly while the page is hidden.
+   */
+  watchForCutOff(elapsedMs: number): void {
+    if (!this.graph || !this.processing || this.gain === 0) return;
+    const { analyzer } = this.graph;
+    if (this.samples.length !== analyzer.fftSize) this.samples = new Float32Array(analyzer.fftSize);
+    analyzer.getFloatTimeDomainData(this.samples as Float32Array<ArrayBuffer>);
+    this.cutOffMs = this.samples.every((sample) => sample === 0) ? this.cutOffMs + Math.min(elapsedMs, CUT_OFF_AFTER_MS / 2) : 0;
+    this.reportInterruption();
+  }
+
+  private reportInterruption(): void {
+    const interrupted = this.trackMuted || this.cutOff;
     if (interrupted === this.interrupted) return;
     this.interrupted = interrupted;
     this.onInterrupted?.(interrupted);
@@ -195,6 +225,8 @@ export class Microphone {
   private release(): void {
     clearTimeout(this.interruptedTimer);
     this.interrupted = false;
+    this.trackMuted = false;
+    this.cutOffMs = 0;
     this.dropPlain();
     if (this.graph) this.graph.context.onstatechange = null;
     if (this.graph) closeAudioGraph(this.graph);

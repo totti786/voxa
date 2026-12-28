@@ -40,6 +40,13 @@ export function isPrivateId(roomId: string): boolean {
   return roomId.startsWith(PRIVATE_PREFIX);
 }
 
+const HIDDEN_PATTERN = /~[a-z2-7]{12}$/;
+
+/** A room people only reach by its link, see web/src/hidden.ts. Never listed. */
+export function isHiddenId(roomId: string): boolean {
+  return HIDDEN_PATTERN.test(roomId);
+}
+
 export function privateRoomId(secret: string): string {
   return PRIVATE_PREFIX + crypto.createHash('sha256').update(`voxa-room:${secret}`).digest('base64url');
 }

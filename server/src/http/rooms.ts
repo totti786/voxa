@@ -5,6 +5,7 @@ import { isClientId } from '../signaling/protocol.js';
 
 const MAX_BODY_BYTES = 4096;
 const MAX_ROOM_SIZE = 10;
+const MAX_FIND = 20;
 
 class RequestError extends Error {
   constructor(
@@ -57,6 +58,13 @@ async function createRoom(req: http.IncomingMessage, res: http.ServerResponse): 
   sendJson(res, 201, { id, maxUsers, hasPassword: !!password });
 }
 
+/** Asked in a body, not an address, which would end up in the logs of every server on the way. */
+async function findRooms(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const { ids } = await readJson(req);
+  if (!Array.isArray(ids) || ids.length > MAX_FIND || !ids.every((id) => typeof id === 'string')) throw new RequestError(400, 'invalid_request');
+  sendJson(res, 200, roomState.findHiddenRooms([...new Set(ids as string[])]));
+}
+
 const REMOVE_STATUS = { removed: 200, not_found: 404, room_in_use: 409, not_owner: 403 } as const;
 
 async function removeRoom(id: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -92,6 +100,7 @@ export function createRequestHandler(allowedOrigins?: string[]): http.RequestLis
     const route = async (): Promise<void> => {
       if (path === '/api/rooms' && req.method === 'GET') return sendJson(res, 200, roomState.getRooms());
       if (path === '/api/rooms' && req.method === 'POST') return createRoom(req, res);
+      if (path === '/api/rooms/find' && req.method === 'POST') return findRooms(req, res);
       if (path.startsWith('/api/rooms/') && req.method === 'DELETE') {
         return removeRoom(decodeRoomId(path.slice('/api/rooms/'.length)), req, res);
       }

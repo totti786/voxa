@@ -43,12 +43,15 @@ call, voices included. Options go in the address:
 ## Using it
 
 - Every room has a link, `/r/<room name>`, which the **Invite** button copies.
+- A **hidden** room never shows in the list. Its link has a code in it that
+  nobody can guess, so only people who get the link can join. The lobby keeps the
+  hidden rooms you have been in, on your device only.
 - Whoever makes a room runs it: they can mute people for everyone, remove them,
   and remove the room once it is empty. Someone removed can come back after 5
   minutes.
 - Shortcuts in a room: `M` mute, `D` sound, `P` or space hold to talk, `C` chat.
 - Hold to talk (Settings): hold the button, slide up to stay on, tap to stop. While muted, holding the button lets you say one thing.
-- Calls go on in the background, with the screen off and across network changes. The server holds a dropped person's place for 60 seconds, so others don't see them leave. Someone who closes the browser and comes back gets that place too, whatever name they type.
+- Calls go on in the background, with the screen off and across network changes. Android only lets a browser have the microphone while part of it is on screen: elsewhere you still hear the others, they see you muted, and you are told when you come back. To keep talking in other apps, open the floating window from the room's top bar. The server holds a dropped person's place for 60 seconds, so others don't see them leave. Someone who closes the browser and comes back gets that place too, whatever name they type.
 - Settings, colour and the volume of each person are remembered on the device.
 
 ## In other apps

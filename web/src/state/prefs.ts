@@ -18,6 +18,8 @@ export interface Prefs extends MicrophoneSettings {
   personVolumes: Record<string, number>;
   /** Rooms made on this device, so it can offer to remove them. */
   madeRooms: string[];
+  /** Hidden rooms this device has been in, latest first: nothing else would lead back to them. */
+  hiddenRooms: string[];
 }
 
 const KEY = 'voxa-prefs';
@@ -49,6 +51,7 @@ export const DEFAULT_PREFS: Prefs = {
   theme: 'system',
   personVolumes: {},
   madeRooms: [],
+  hiddenRooms: [],
 };
 
 function read(key: string): string | null {
